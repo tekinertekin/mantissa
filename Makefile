@@ -30,7 +30,7 @@ else
     LIBEXT := so
 endif
 
-.PHONY: test testbp testconv testedge testsimd lib dist example mlp train bench benchbp benchconv clean
+.PHONY: test testbp testconv testedge testsimd lib dist example mlp train bench benchbp benchconv vecreport clean
 
 test: $(SRC) tests/test_dtypes.c
 	@mkdir -p $(BUILD)
@@ -134,6 +134,39 @@ benchscale: $(SRC) bench/bench_scaling.c
 benchscale-cross: $(SRC) bench/bench_scaling.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -DTK_MT_MIN_WORK=1 -o $(BUILD)/bench_scaling_cross $^ $(LDFLAGS)
+
+# Per-file, per-dtype record of which loops clang vectorized and which it
+# refused, with the reason. Compile-only, so it is cheap and cannot affect a
+# build. Storage dtype changes the answer -- the narrow reads are what the
+# loaders expand into -- so every dtype is swept, not just the default.
+#
+# Read the summary, not the raw files: most "loop not vectorized" remarks here
+# are hand-written NEON intrinsic loops or `-funroll-loops` scalar tails, where
+# the remark is expected and means nothing. docs/DESIGN.md ("Reading the
+# vectorizer report") carries the triage and the four sites that are real.
+VECDTYPES := 0 1 2 3 4 5 6
+VECFLAGS  := -Rpass=loop-vectorize -Rpass-missed=loop-vectorize \
+             -Rpass-analysis=loop-vectorize
+vecreport:
+	@mkdir -p $(BUILD)/vecreport
+	@for d in $(VECDTYPES); do \
+	    for f in $(SRC); do \
+	        b=`basename $$f .c`; \
+	        $(CC) $(filter-out -DTK_DTYPE=$(DTYPE),$(CFLAGS)) -DTK_DTYPE=$$d \
+	              $(VECFLAGS) -c $$f -o /dev/null \
+	              2> $(BUILD)/vecreport/$$b.d$$d.txt; \
+	    done; \
+	done
+	@printf '%-14s %s\n' file 'dtype: vectorized/refused'
+	@for f in $(SRC); do \
+	    b=`basename $$f .c`; printf '%-14s' $$b; \
+	    for d in $(VECDTYPES); do \
+	        v=`grep -c 'remark: vectorized loop' $(BUILD)/vecreport/$$b.d$$d.txt`; \
+	        m=`grep -c 'loop not vectorized:' $(BUILD)/vecreport/$$b.d$$d.txt`; \
+	        printf ' %s:%s/%s' $$d $$v $$m; \
+	    done; printf '\n'; \
+	done
+	@echo "raw remarks in $(BUILD)/vecreport/ -- triage in docs/DESIGN.md"
 
 clean:
 	rm -rf $(BUILD)
