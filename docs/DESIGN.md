@@ -367,6 +367,64 @@ is opaque to the vectorizer and pays call overhead each iteration. So
 kept only for genuinely pluggable dispatch (e.g. a caller-supplied activation).
 A dispatch mechanism is only "faster" if you measure it in the loop it runs in.
 
+### Reading the vectorizer report
+
+`make vecreport` compiles every kernel at every storage dtype with
+`-Rpass=loop-vectorize`, `-Rpass-missed=loop-vectorize` and
+`-Rpass-analysis=loop-vectorize`, and prints vectorized/refused counts per
+file per dtype. It replaces guessing about which loops are hot-but-scalar.
+
+**The counts are not a score to minimize, and this is the main thing to know
+before reading them.** Three quarters of the "loop not vectorized" remarks are
+loops that *should* refuse:
+
+- **Hand-written NEON intrinsic loops.** `TK__LD4`-based kernels are already
+  vector code; the vectorizer reports "loop control flow is not understood" or
+  "instruction cannot be vectorized" on them because there is nothing left for
+  it to do. This is why fp4 reads 0 vectorized / 29 refused and float32 reads
+  15/7 — fp4's read is a hand-written pair of `TBL` lookups and float32's is a
+  plain `vld1q_f32` the compiler is free to re-derive. **Lower is not worse.**
+- **`-funroll-loops` scalar tails.** Every `for (; i + 8 <= n; i += 8)` block
+  leaves a remainder loop, and the horizontal reduction that closes a
+  four-accumulator dot is scalar by construction. Both get their own remark.
+- **`memset`/`memcpy`/conversion calls** the vectorizer sees as opaque
+  ("call instruction cannot be vectorized") — the packing and zero-fill loops
+  in `conv.c`, and `tk_q` on the f32 ladder.
+
+**A static instruction mix is not a measurement either.** Counting
+`fmla.4s` against scalar `fadd s` per symbol looked alarming — `_gemv_range`
+reads 20% vector by static count — but the scalar instructions are almost all
+in unrolled tails and horizontal reductions executed O(1) times per row, while
+the vector instructions sit in the inner loop executed n/8 times. Static
+counts weight those equally, so the ratio says nothing about the kernel that
+runs. Two false leads came out of it before the loops were read: `_tk_dot`'s
+25 `fmul.4s` against 102 scalar `fadd s`, and a "runtime pointer checks
+needed" refusal at the `wr[j] += a * x[j]` update in `tk_perceptron_epoch_f32`
+whose two pointers are **already** `restrict`-qualified. Neither is a defect.
+
+`llvm-mca` would be the right tool for the port-pressure and spill question
+and is **not available** — Apple's toolchain does not ship it, and the
+Homebrew build reachable on this machine is x86_64, so it would model the
+wrong core. That half of the investigation is open, not done.
+
+What the report does say, after the noise is subtracted:
+
+- **tekin32 is the only storage format with neither a vector loader nor a
+  vectorized fallback** — 0 vectorized / 43 refused in `ops.c`, against
+  tekin8's 17/11. `TK__LD4` covers float32, bfloat16, tekin8, fp4 and fp16;
+  e5m2 is absent deliberately (its explicit NEON read measured 0.85-0.87×,
+  below), but tekin32 was simply never tried.
+- **The direct small-shape conv reduction refuses on FP reassociation**, and
+  its per-tap `if (ix < 0 || ix >= in_w) continue;` bounds test sits in the
+  innermost loop. The batched GEMM path already hoists this (the `interior`
+  predicate); the direct path does not.
+- **`tk_loss`'s BCE reduction** refuses for the same reassociation reason.
+  Allowing it would change results, so it is a numerics decision, not a free
+  win.
+- **The maxpool backward scatter** (`dxp[ap[i]] += dyp[i]`) refuses with
+  "cannot identify array bounds". That one is a genuine scatter through an
+  argmax index and is not a vectorization candidate at all.
+
 ### Optimizations measured and rejected
 
 Several textbook optimizations were tried and dropped because the measurement
