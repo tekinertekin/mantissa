@@ -484,6 +484,32 @@ disagreed with the theory. Recorded here so they are not re-attempted.
   read *wins* (~1.17×), because its sixteen entries fit what TBL indexes while
   E5M2's 256 do not. What loses is reconstructing a table lookup with
   arithmetic, not vectorizing a small table.
+
+  **tekin32 is the same rule's clearest case, and the largest win of the set at
+  1.87×/1.91×** (GEMV 10.66 → 19.72 GFLOP/s, batch GEMM 11.65 → 22.20, 22
+  paired runs against a ±1.3% A/A floor). At 32 bits wide there is no table
+  option at all — 2^32 entries — so its scalar read is unavoidably arithmetic
+  *plus branches*: a subnormal case, an inf/nan case, and a carry test on the
+  round-half-to-even tie. That is precisely the "arithmetic beats a table when
+  the arithmetic vectorizes" side of the rule, with the extra headroom that it
+  was starting from branches rather than from a clean scalar multiply. Its
+  vector form needs no reassembly for the normal case: leaving tekin32's
+  exponent in the float32 exponent field and correcting the bias with one exact
+  multiply by 2^64 is the same trick as tekin8's 2^247, and adding the mantissa
+  to the exponent field instead of or-ing it lets the tie carry increment the
+  exponent for free. Only subnormals and inf/nan need selects.
+
+  Two things fell out of measuring it that are worth keeping. The vectorized
+  read is bit-identical over **all 2^32 encodings**, not a sample — the domain
+  is small enough to sweep exhaustively, which is the strongest form of the
+  bit-exactness argument used elsewhere in this file. And the 4-row kernel's
+  results *change* while `tk_dot`'s do not (`TK__LD4` only feeds the 4-row
+  path), because 4 lanes × 2 chains is a different reduction order from 4
+  scalar accumulators. It is the **more accurate** order: against a float64
+  reference over 64×2048, worst relative error 3.30e-04 → 1.80e-04 and mean
+  2.18e-06 → 1.53e-06, a shallower summation tree. Reduction-order changes in
+  this library are not automatically losses and are worth scoring rather than
+  assuming.
 - **Explicit NEON for the backward pass** — **~40% slower** for the `dx`
   reduction than the compiler's auto-vectorized scalar loop. Backward is
   store-bandwidth bound (it writes `dW`, 4×params bytes), so hand-vectorizing the
