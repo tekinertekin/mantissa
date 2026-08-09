@@ -93,6 +93,61 @@ static void tk__dot4_bfmlal(const tk_bf16_t *W, int in, const tk_bf16_t *x, floa
 static inline float32x4_t tk__fp16x4(const tk_fp16_t *p) {
     return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p)));
 }
+#elif TK_DTYPE == TK_DTYPE_TEKIN32
+#define TK_HAVE_NEON_T32 1
+/* Load 4 tekin32 as float32, lane-for-lane the same arithmetic as
+ * tk_t32_to_float. tekin32 is 1-7-24, so against float32's 1-8-23 the mantissa
+ * loses one bit and the exponent bias moves 63 -> 127.
+ *
+ * The normal case needs no reassembly: leave tekin32's own exponent sitting in
+ * the float32 exponent field and correct the bias with a single multiply by
+ * 2^64, exactly as the tekin8 read scales by 2^247. 1.fm * 2^(e-127) * 2^64 is
+ * 1.fm * 2^(e-63), and e <= 126 keeps every product normal, so the multiply is
+ * exact and cannot underflow. Zero falls out of the same expression as a signed
+ * zero, which matters because padded tails and sparse weights hit it often.
+ *
+ * The mantissa is added to the exponent field rather than or-ed into it so that
+ * a round-half-to-even tie carrying out of bit 23 increments the exponent for
+ * free -- the scalar read spends an `if (fm == 0x800000u)` on that case.
+ *
+ * Two selects remain for the encodings the multiply cannot reach: subnormals
+ * (m * 2^-86, where dropping a mantissa bit would be lossy) and inf/nan. Both
+ * are branchless, since a data-dependent branch would mispredict on any tensor
+ * that mixes them in. Bit-identical to the scalar read -- see
+ * tests/test_simd.c, which sweeps every exponent against a mantissa corpus. */
+static inline float32x4_t tk__t32x4(const tk_t32_t *p) {
+    const uint32x4_t zero = vdupq_n_u32(0u);
+    const uint32x4_t v    = vld1q_u32(p);
+    const uint32x4_t s    = vandq_u32(v, vdupq_n_u32(0x80000000u));
+    const uint32x4_t m    = vandq_u32(v, vdupq_n_u32(0x00FFFFFFu));
+    const uint32x4_t e    = vandq_u32(vshrq_n_u32(v, 24), vdupq_n_u32(0x7Fu));
+    const uint32x4_t mnz  = vmvnq_u32(vceqq_u32(m, zero));
+
+    /* 24 -> 23 mantissa bits, RNE: the dropped bit is the whole remainder, so a
+     * tie rounds up only when the kept low bit is odd. */
+    uint32x4_t fm = vshrq_n_u32(m, 1);
+    fm = vaddq_u32(fm, vandq_u32(vandq_u32(m, fm), vdupq_n_u32(1u)));
+
+    /* v >> 1 slides the 7-bit exponent from bits 24-30 down to bits 23-29. */
+    const uint32x4_t ef = vandq_u32(vshrq_n_u32(v, 1), vdupq_n_u32(0x7Fu << 23));
+    const float32x4_t r = vmulq_f32(
+        vreinterpretq_f32_u32(vorrq_u32(s, vaddq_u32(ef, fm))),
+        vreinterpretq_f32_u32(vdupq_n_u32(191u << 23)));          /* 2^64 */
+
+    /* e == 0, m != 0: subnormal, exactly m * 2^-86. */
+    const float32x4_t sub = vmulq_f32(vcvtq_f32_u32(m),
+                                      vdupq_n_f32(1.2924697071141057e-26f));
+    uint32x4_t out = vbslq_u32(vandq_u32(vceqq_u32(e, zero), mnz),
+                               vorrq_u32(s, vreinterpretq_u32_f32(sub)),
+                               vreinterpretq_u32_f32(r));
+
+    /* e == 0x7F: inf, or a quiet nan with no payload, matching the scalar read. */
+    out = vbslq_u32(vceqq_u32(e, vdupq_n_u32(0x7Fu)),
+                    vorrq_u32(s, vorrq_u32(vdupq_n_u32(0x7F800000u),
+                                           vandq_u32(vdupq_n_u32(0x00400000u), mnz))),
+                    out);
+    return vreinterpretq_f32_u32(out);
+}
 #elif TK_DTYPE == TK_DTYPE_TEKIN8
 #define TK_HAVE_NEON_F8 1
 /* Load 4 tekin8 as float32, lane-for-lane the same arithmetic as
@@ -298,6 +353,8 @@ float tk_dot(const tk_scalar_t *restrict a, const tk_scalar_t *restrict b, int n
   #define TK__LD4(p) tk__fp4x4(p)          /* two TBL lookups + combine */
 #elif defined(TK_HAVE_NEON_FP16)
   #define TK__LD4(p) tk__fp16x4(p)         /* load + FCVTL */
+#elif defined(TK_HAVE_NEON_T32)
+  #define TK__LD4(p) tk__t32x4(p)          /* rebias by one exact multiply */
 #endif
 
 /* Load four elements starting at element index k. Packed storage puts two per
@@ -326,7 +383,7 @@ static inline void tk__dot4(const tk_scalar_t *restrict W, int in,
                        *restrict w2 = W + 2 * in, *restrict w3 = W + 3 * in;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     int i = 0;
-#if defined(TK_HAVE_NEON_F32) || defined(TK_HAVE_NEON_BF16) || defined(TK_HAVE_NEON_FP16) || defined(TK_HAVE_NEON_F8) || defined(TK_HAVE_NEON_FP4)
+#if defined(TK_HAVE_NEON_F32) || defined(TK_HAVE_NEON_BF16) || defined(TK_HAVE_NEON_FP16) || defined(TK_HAVE_NEON_F8) || defined(TK_HAVE_NEON_FP4) || defined(TK_HAVE_NEON_T32)
   #if defined(TK_HAVE_BF16_MLAL)
     if (tk__cpu_has_bf16()) { tk__dot4_bfmlal(W, in, x, out); return; }
   #endif

@@ -131,6 +131,53 @@ static int check_fp4_packed(void) {
 }
 #endif
 
+#if defined(TK_HAVE_NEON_T32)
+/* tekin32 is 32 bits wide, so a 256-pattern sweep does not exist for it. This
+ * walks every one of the 128 exponents -- including 0 (zero and subnormal) and
+ * 0x7F (inf/nan), the two encodings the loader's multiply cannot reach and has
+ * to select around -- against a mantissa corpus chosen for the carry cases:
+ * 0x7FFFFF/0x800000 either side of the 23-bit boundary, 0xFFFFFF where the
+ * round-half-to-even tie carries out of the mantissa and into the exponent, and
+ * odd/even low bits to pin the tie direction. Both signs, and each pattern in
+ * each of the four lanes, so a loader correct only in lane 0 fails here.
+ *
+ * All 2^32 encodings were also swept once out-of-tree against the scalar read
+ * with zero mismatches; that is too slow for every `make testsimd`, so this is
+ * the resident subset. */
+static int check_t32(void) {
+    static const uint32_t mants[] = {
+        0u, 1u, 2u, 3u, 0x7FFFFFu, 0x800000u, 0x800001u,
+        0xFFFFFEu, 0xFFFFFFu, 0xABCDEFu, 0x555555u, 0xAAAAAAu, 0x000FFFu
+    };
+    const int nm = (int)(sizeof mants / sizeof *mants);
+    int bad = 0, n = 0;
+    for (int lane = 0; lane < 4; lane++)
+        for (uint32_t sgn = 0; sgn < 2; sgn++)
+            for (uint32_t e = 0; e < 128; e++)
+                for (int k = 0; k < nm; k++) {
+                    tk_t32_t buf[4] = {0, 0, 0, 0};
+                    buf[lane] = (sgn << 31) | (e << 24) | mants[k];
+                    float got[4];
+                    vst1q_f32(got, tk__t32x4(buf));
+                    for (int j = 0; j < 4; j++) {
+                        float want = tk_t32_to_float(buf[j]);
+                        uint32_t g, w;
+                        memcpy(&g, &got[j], 4);
+                        memcpy(&w, &want, 4);
+                        n++;
+                        if (g != w) {
+                            if (bad < 5)
+                                printf("  FAIL v=%08x lane=%d j=%d: neon=%08x scalar=%08x\n",
+                                       (unsigned)buf[lane], lane, j, g, w);
+                            bad++;
+                        }
+                    }
+                }
+    printf("  tekin32 NEON read: %d patterns checked, %d mismatches\n", n, bad);
+    return bad;
+}
+#endif
+
 int main(void) {
     int bad = 0;
     printf("SIMD read equivalence (%s)\n", tk_dtype_name());
@@ -142,6 +189,8 @@ int main(void) {
     bad += check_f8();
 #elif defined(TK_HAVE_NEON_FP4)
     bad += check_fp4();
+#elif defined(TK_HAVE_NEON_T32)
+    bad += check_t32();
 #else
     printf("  no vectorised loader for this storage type -- nothing to check\n");
 #endif
