@@ -414,16 +414,26 @@ What the report does say, after the noise is subtracted:
   tekin8's 17/11. `TK__LD4` covers float32, bfloat16, tekin8, fp4 and fp16;
   e5m2 is absent deliberately (its explicit NEON read measured 0.85-0.87×,
   below), but tekin32 was simply never tried.
-- **The direct small-shape conv reduction refuses on FP reassociation**, and
-  its per-tap `if (ix < 0 || ix >= in_w) continue;` bounds test sits in the
-  innermost loop. The batched GEMM path already hoists this (the `interior`
-  predicate); the direct path does not.
+- **`conv_fwd_direct`'s reduction refuses on FP reassociation**, and its
+  per-tap `if (ix < 0 || ix >= in_w) continue;` bounds test sits in the
+  innermost loop where the batched path hoists it (the `interior` predicate).
+  **Not a target, on inspection:** that function runs only when the `cols`
+  scratch `malloc` fails, and it is the reference the conv tests cross-check
+  against. It is an out-of-memory fallback whose value is being obviously
+  correct, so the bounds test stays where it is easiest to read.
 - **`tk_loss`'s BCE reduction** refuses for the same reassociation reason.
-  Allowing it would change results, so it is a numerics decision, not a free
-  win.
+  Also not worth taking: it is O(outputs) against the GEMM's
+  O(outputs x inputs), and allowing the reassociation would change results —
+  a numerics decision, not a free win.
 - **The maxpool backward scatter** (`dxp[ap[i]] += dyp[i]`) refuses with
-  "cannot identify array bounds". That one is a genuine scatter through an
-  argmax index and is not a vectorization candidate at all.
+  "cannot identify array bounds". A genuine scatter through an argmax index,
+  not a vectorization candidate at all.
+
+So the report's yield was **one** actionable item out of four flagged sites,
+and three sites that are correctly the way they are. That is a reasonable
+return for a compile-only sweep, and worth writing down in both directions:
+the value of the report is as much in closing off the three as in finding the
+one.
 
 ### Optimizations measured and rejected
 
