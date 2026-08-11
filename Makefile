@@ -17,6 +17,16 @@ CFLAGS  := -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
            -Iinclude -DTK_DTYPE=$(DTYPE) -fvisibility=hidden -pthread
 LDFLAGS := -lm -pthread
 
+# Optional link-time optimization: `make LTO=1 bench`. Off by default so the
+# portable build stays reproducible; -flto moves inlining and vectorization to
+# link time, which also means compile-time -Rpass reports go quiet under it --
+# hence the -flto filter in the vecreport target below.
+LTO ?= 0
+ifeq ($(LTO),1)
+    CFLAGS  += -flto
+    LDFLAGS += -flto
+endif
+
 SRC     := src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c src/conv.c
 # test_simd.c includes src/ops.c directly to reach its static inline loaders,
 # so it must not also link the standalone object.
@@ -152,7 +162,7 @@ vecreport:
 	@for d in $(VECDTYPES); do \
 	    for f in $(SRC); do \
 	        b=`basename $$f .c`; \
-	        $(CC) $(filter-out -DTK_DTYPE=$(DTYPE),$(CFLAGS)) -DTK_DTYPE=$$d \
+	        $(CC) $(filter-out -flto -DTK_DTYPE=$(DTYPE),$(CFLAGS)) -DTK_DTYPE=$$d \
 	              $(VECFLAGS) -c $$f -o /dev/null \
 	              2> $(BUILD)/vecreport/$$b.d$$d.txt; \
 	    done; \
@@ -167,6 +177,31 @@ vecreport:
 	    done; printf '\n'; \
 	done
 	@echo "raw remarks in $(BUILD)/vecreport/ -- triage in docs/DESIGN.md"
+
+# Profile-guided optimization, three passes: instrument, run, rebuild against
+# the profile. `make pgo` leaves build/benchmark_pgo next to a plain
+# build/benchmark so the two can be compared directly.
+#
+# The benchmark suite is the profile workload. That is the honest choice only
+# because it is also where the published numbers come from -- a profile
+# gathered on one set of shapes and applied to another is the standard way PGO
+# produces regressions rather than gains, so PGO stays opt-in and is never
+# folded into the default build. Pass DTYPE through as usual.
+PROF     := $(BUILD)/pgo
+PROFDATA := $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-profdata,llvm-profdata)
+
+.PHONY: pgo
+pgo: $(SRC) bench/benchmark.c
+	@rm -rf $(PROF)
+	@mkdir -p $(PROF)
+	$(CC) $(CFLAGS) -fprofile-generate=$(PROF) -o $(BUILD)/benchmark_gen \
+	      $(SRC) bench/benchmark.c $(LDFLAGS) -fprofile-generate=$(PROF)
+	@echo "--- profiling run (output suppressed) ---"
+	@LLVM_PROFILE_FILE=$(PROF)/%p.profraw ./$(BUILD)/benchmark_gen > /dev/null
+	@$(PROFDATA) merge -output=$(PROF)/bench.profdata $(PROF)/*.profraw
+	$(CC) $(CFLAGS) -fprofile-use=$(PROF)/bench.profdata \
+	      -o $(BUILD)/benchmark_pgo $(SRC) bench/benchmark.c $(LDFLAGS)
+	@echo "built $(BUILD)/benchmark_pgo  (dtype=$(DTYPE), profile from $(PROF))"
 
 clean:
 	rm -rf $(BUILD)
