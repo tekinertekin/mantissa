@@ -435,6 +435,36 @@ return for a compile-only sweep, and worth writing down in both directions:
 the value of the report is as much in closing off the three as in finding the
 one.
 
+### Measuring an A/B on this machine
+
+Three traps that cost real time, recorded because anyone benchmarking this repo
+will hit them. They are about the harness and the host, not about any kernel.
+
+**Use the GFLOP/s fields, not the `ms` fields, for anything under 5%.** The
+benchmark prints both, and the `ms` figures are printed to three decimals —
+which at GEMV's ~0.061 ms and GEMM's ~0.021 ms is **two significant figures**.
+One unit in the last place is therefore 1.6% for GEMV and roughly 5% for GEMM,
+so a paired ratio built from `ms` snaps onto exactly 1.0000 with a degenerate
+confidence interval and reports "no difference" whatever the truth is. The
+GFLOP/s fields carry 4-5 significant figures and are the ones to parse.
+
+**The noise floor is a property of how settled the machine is, not of the
+machine.** Measured, not asserted: with one sibling job at 768% CPU (load
+average 13.9) nothing was resolvable at all, and that sibling's *own* A/A
+control drifted from ±20% early in its run to ±3% late, as thermals and DVFS
+settled. Waiting 690 s for the machine to drain was the difference between an
+unusable and a usable campaign. Two practical consequences: take the A/A
+control **in the same session and the same threading regime** as the comparison
+it gates, and treat a wide A/A as "come back later" rather than as the floor.
+
+**Multithreaded GEMV is close to unmeasurable here.** Within a single 40-round
+campaign the *baseline* arm's absolute throughput wandered **281%** — 42 to 160
+GFLOP/s — with individual round ratios as extreme as 0.302 and 5.13. Paired,
+randomised, median-of-ratio survived that intact; any unpaired comparison of
+absolute numbers would have been noise dressed as a finding. This is the
+concrete version of the warning that two measurements taken at different
+moments compare two different machines.
+
 ### Optimizations measured and rejected
 
 Several textbook optimizations were tried and dropped because the measurement
@@ -835,6 +865,54 @@ threshold.
   no new scratch in the common case), and the `W` read stays contiguous and
   auto-vectorizable if `i` is blocked — hand-written NEON there measured ~40%
   *slower* than the compiler's scalar loop, per the entry above.
+- **LTO (`-flto`) and PGO (`-fprofile-generate`/`-fprofile-use`)** — **LTO has
+  no speed effect; PGO has no useful one.** Both are implemented and both stay
+  opt-in (`make LTO=1`, `make pgo`), which is now a measured position rather
+  than caution. ~1140 benchmark runs across 14 phases, every comparison ≥20
+  paired randomised rounds and most 30-40, each with its own A/A control taken
+  in the same threading regime.
+
+  *The controls were proven, not assumed.* The two A/A arms were compiled from
+  identical source to different output names, and their Mach-O `__text`
+  sections hash the same (`3aa6eae1cd787bcf`) — the 1228 bytes that differ are
+  only `LC_UUID` and the ad-hoc code signature computed over it. The `lto` and
+  `pgo` binaries hash *differently*, which proves the flags were actually
+  applied rather than silently dropped. **Hashing `__text` to validate an A/A
+  arm is a better proof than trusting the build system**, and it is cheap;
+  prefer it whenever a control is supposed to be byte-equivalent.
+
+  *Resolution floors:* 0.25-0.58% single-threaded, **1.5-13% multithreaded**.
+  The number that makes the point: the multithreaded bfloat16 GEMV A/A median
+  landed at **1.0189** — byte-identical code measuring 1.9% apart.
+
+  *Two false wins, caught by the gate.* float32 GEMV under LTO measured 0.9788
+  with a CI excluding 1.0, which reads as "2.1% faster" — but the A/A band in
+  that same regime is **3.04% wide**, so the effect is inside the noise.
+  bfloat16 GEMM under PGO excluded 1.0 by 0.02%, then failed a confirmation run
+  against a simultaneous A/A channel. Both are named here deliberately: they
+  are the argument for why a control taken *in the same regime* is not
+  optional. A CI excluding 1.0 is not a result if the A/A band is wider than
+  the effect.
+
+  *The one real effect, with its limits.* float32 GEMM batch=64,
+  single-threaded, under PGO: **1.0% faster** (0.9899, replicated at 0.9900 on
+  an independent seed, against an in-rotation A/A of 0.9972, CIs disjoint). The
+  mechanism was identified rather than guessed — PGO relocated `_gemm_worker`,
+  so this is **instruction locality, not vectorization**. It then fails every
+  test of generality: it vanishes under the shipped multithreaded default, does
+  nothing on bfloat16, and the profile was trained on the very benchmark it was
+  scored against. 1.0% is a best case under favourable conditions, not a
+  shippable claim.
+
+  *Binary size, stated honestly.* bfloat16 shrank 154,408 → 68,648 bytes
+  (−55.5%) under LTO, which sounds dramatic and mostly is not: it is
+  dead-stripping `conv`, `backprop` and `loss`, which the benchmark binary
+  never calls, made possible by a static executable plus `-fvisibility=hidden`.
+  **The shipped `.dylib` has to export its API, so expect far less there.**
+
+  *Build cost:* PGO is **3.6×** a normal build at bfloat16 and 2.8× at
+  float32, for its three passes. LTO builds were *faster* than baseline —
+  per-translation-unit work becomes bitcode and codegen happens once at link.
 - **Runtime tile autotuning** (measure 4×8 / 6×8 / 6×12 / 6×16 / 8×8 on first
   run, cache the winner, ATLAS-style) — **not rejected on merit, deferred
   because it is not the drop-in it is usually described as.** Worth writing
