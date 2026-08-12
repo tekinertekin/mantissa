@@ -687,6 +687,24 @@ Two suggestions were already in place: `dW`/`dx` are computed in one pass over
 the weights (no double read), and small layers skip the thread pool via a work
 threshold.
 
+- **Runtime tile autotuning** (measure 4×8 / 6×8 / 6×12 / 6×16 / 8×8 on first
+  run, cache the winner, ATLAS-style) — **not rejected on merit, deferred
+  because it is not the drop-in it is usually described as.** Worth writing
+  down, because outside reviews rank it first and scope it as a micro-kernel
+  swap. In this tree `TK_CONV_MR`/`TK_CONV_NR` are compile-time `enum`s with 29
+  use sites, six of them array dimensions (`float Ct[MR*NR]` in three drivers,
+  `int run_t0[NR]`/`run_len[NR]`/`run_iy0[NR]`/`run_ixb[NR]` in the run-based
+  packer), and the aarch64 micro-kernel is hand-unrolled *per tile shape* —
+  6×16 and 8×12 are two separate functions selected by `#if`. The tile
+  geometry is baked into the packing layout, the scratch sizing and the loop
+  nest, not just the kernel. So the options are (a) compile the whole GEMM
+  driver once per shape and dispatch, which multiplies code size in a kernel
+  where I-cache pressure is already a suspected limit, or (b) make MR/NR
+  runtime with max-sized buffers, which puts variable strides into the hot
+  packing loops. Meanwhile the cheap version — autotuning only the parameters
+  that are already runtime-safe, `NC` and `PB` — aims at values this file
+  records as **swept 128/256/512 and flat within noise**, so its expected
+  payoff is about zero. Needs a decision on (a) vs (b) before any code.
 - **Cache-line padding of `db` to defeat false sharing** in `bwd_range` —
   rejected on structure, before spending a measurement on it. `db[o] = dz` is
   the only `db` write, `tk_parallel_for` hands each worker a *contiguous*
