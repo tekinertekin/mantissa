@@ -687,6 +687,24 @@ Two suggestions were already in place: `dW`/`dx` are computed in one pass over
 the weights (no double read), and small layers skip the thread pool via a work
 threshold.
 
+- **Narrow storage for conv** — the top item on this project's own list and on
+  two outside reviews', all three of which scoped it as *porting the existing
+  narrow-read machinery from `ops.c`*, on the reasoning that `ops.c` already
+  has `TK__LD4`, the TBL loaders and all seven dtypes while `conv.c` is the one
+  file still hard-wired to float32. **The premise is wrong, and it changes the
+  estimate.** Counted: `conv.c` contains 281 occurrences of `float` and
+  **zero** of `tk_scalar_t`, `TK_TO_FLOAT` or `TK_FROM_FLOAT` — it shares
+  nothing at all with the narrow path. Worse, the loaders are not reachable:
+  they are `static inline` *inside* `ops.c` because they are only ever called
+  from the dot kernel, which is exactly why `tests/test_simd.c` `#include`s
+  `../src/ops.c` rather than a header, and says so. So the work is not a port;
+  it is (1) extract the loaders into a shared internal header — the same
+  seam as the family-layering split — then (2) thread a storage type through
+  the conv driver, the two packers and the micro-kernels, and (3) decide what
+  happens to the public API, since all **12** `TK_API` entry points in
+  `conv.h` take `const float *` and a narrow kernel needs a `tk_scalar_t`
+  entry point beside each one. Step (3) is a public-API decision and is what
+  actually gates this, not the kernel work.
 - **Hyper-fusion: folding max-pooling into the conv tile store** — rejected on
   tile geometry, which is decidable by reading the packer and needs no
   measurement. The mechanism exists (bias and activation already fold into the
