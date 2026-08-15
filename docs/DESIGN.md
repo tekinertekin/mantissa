@@ -687,6 +687,27 @@ Two suggestions were already in place: `dW`/`dx` are computed in one pass over
 the weights (no double read), and small layers skip the thread pool via a work
 threshold.
 
+- **Output-stationary `dx` (deleting the `calloc(T * in_dim)`)** — the best
+  *idea* an outside review produced, and its ceiling is small enough to state
+  before writing it. `tk_linear_backward` parallelizes over output rows `o`, so
+  `dW` and `db` are disjoint per worker and need no partials; only `dx` is a
+  reduction over `o`, and it pays a `calloc(T * in_dim)` plus a `T × in_dim`
+  write, read and final sum. Inverting the nest to own disjoint spans of `i`
+  and accumulate `sum_o W[o][i] * dz[o]` to completion would delete that
+  buffer outright — and would make `dx` bit-reproducible independent of thread
+  count, which is a correctness gain, not just a speed one.
+  **But the overhead it removes is `2T/out_dim` of the pass's traffic**
+  (`2 · T · in_dim` against `dW`'s `out_dim · in_dim`), and the path only
+  engages at all when `T > 1`, `dx != NULL` and `out_dim · in_dim >=
+  TK_MT_MIN_WORK` (2^18). At T=10 that is ~2% at `out_dim` 1024, ~8% at 256,
+  and only reaches ~31% at `out_dim` 64 — which additionally forces `in_dim >=
+  4096` to clear the threshold. So it is a narrow-regime win, not a general
+  one, and the honest expectation is low single digits at typical shapes.
+  Two implementation notes for whoever takes it: the second pass needs every
+  `dz[o]`, which the first pass already writes to `db` when `db != NULL` (so
+  no new scratch in the common case), and the `W` read stays contiguous and
+  auto-vectorizable if `i` is blocked — hand-written NEON there measured ~40%
+  *slower* than the compiler's scalar loop, per the entry above.
 - **Runtime tile autotuning** (measure 4×8 / 6×8 / 6×12 / 6×16 / 8×8 on first
   run, cache the winner, ATLAS-style) — **not rejected on merit, deferred
   because it is not the drop-in it is usually described as.** Worth writing
