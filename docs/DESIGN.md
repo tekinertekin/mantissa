@@ -687,6 +687,17 @@ Two suggestions were already in place: `dW`/`dx` are computed in one pass over
 the weights (no double read), and small layers skip the thread pool via a work
 threshold.
 
+- **Cache-line padding of `db` to defeat false sharing** in `bwd_range` —
+  rejected on structure, before spending a measurement on it. `db[o] = dz` is
+  the only `db` write, `tk_parallel_for` hands each worker a *contiguous*
+  range of `o`, and each `o` costs an O(`in_dim`) inner loop. So at most the
+  first and last cache line of a worker's range is shared with a neighbour,
+  each written exactly once per call, against `in_dim` floats of real work per
+  row — there is no repeated contention to defeat. The `dx` partials entry
+  above is the cautionary precedent: padding them won ~1.6× in an isolated
+  contention microbenchmark and lost ~10% in the real backward. An isolated
+  microbenchmark of `db` would make the same mistake more cheaply.
+
 ## 3. Reuse across architectures
 
 `tk_linear_forward` — `activation(W·x + bias)` with an optional (NULL-able)
