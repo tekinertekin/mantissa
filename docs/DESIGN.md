@@ -687,6 +687,39 @@ Two suggestions were already in place: `dW`/`dx` are computed in one pass over
 the weights (no double read), and small layers skip the thread pool via a work
 threshold.
 
+- **Flushing denormals to zero via `FPCR.FZ` (FZ/DAZ)** — **there is no
+  denormal penalty to flush.** `FPCR.FZ` is writable from user space on this
+  M4, and the same NEON FMA loop over all-normal against all-subnormal data
+  measures, min of 25 interleaved passes:
+
+  | | time | vs normals |
+  | --- | --- | --- |
+  | FZ=0, normals | 0.0284 s | baseline |
+  | FZ=0, subnormals | 0.0281 s | 0.991× |
+  | FZ=1, normals | 0.0285 s | 1.003× |
+  | FZ=1, subnormals | 0.0282 s | 0.992× |
+
+  The FZ=1-on-normals cell is the control — flushing cannot help data with no
+  subnormals in it — and at 1.003× it puts resolution near ±1%, inside which
+  every other cell sits. Apple Silicon handles subnormals in hardware without
+  trapping, so the latency-spike premise the suggestion rests on is
+  x86-flavoured and does not transfer.
+
+  **Worth recording how this nearly went wrong.** An earlier run of the same
+  harness, taken while two other measurement jobs were on the machine, reported
+  subnormals at **1.073×** and would have justified shipping an opt-in flag for
+  a 7% win that does not exist. The tell was in the control: it read 0.955×,
+  and a number that says flushing speeds up data containing no subnormals is a
+  statement about the machine, not the flag. Same lesson as the paired-timing
+  entries above, in the opposite direction — contention manufactures penalties
+  as readily as it manufactures wins.
+
+  Two further reasons not to revisit it: the narrow-format loaders decode
+  subnormal *encodings* into normal float32 values (tekin32's subnormal path
+  yields `m · 2^-86`, tekin8's ~`2^-9`, fp4's 0.5), so the kernels barely see a
+  float32 subnormal in the first place — bfloat16's `e == 0` encodings are the
+  one exception, and weights at 1e-40 mean training has already collapsed. And
+  flushing changes results, in a library whose entire argument is numerics.
 - **Narrow storage for conv** — the top item on this project's own list and on
   two outside reviews', all three of which scoped it as *porting the existing
   narrow-read machinery from `ops.c`*, on the reasoning that `ops.c` already
