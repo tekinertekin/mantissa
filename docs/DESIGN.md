@@ -687,6 +687,19 @@ Two suggestions were already in place: `dW`/`dx` are computed in one pass over
 the weights (no double read), and small layers skip the thread pool via a work
 threshold.
 
+- **Hyper-fusion: folding max-pooling into the conv tile store** — rejected on
+  tile geometry, which is decidable by reading the packer and needs no
+  measurement. The mechanism exists (bias and activation already fold into the
+  tile store), and the usual caveat attached to the idea is that the pool
+  window must align with the tile. It cannot here. A GEMM column is output
+  pixel *(sample, patch)*, and `convg_pack_panel` splits a micro-panel's
+  columns into runs that share *one output row* — so the `NR = 16` columns a
+  tile covers lie along a single row of the output. A 2×2 pool window needs
+  rows `oy` and `oy+1`, which are `ow` columns apart. The window therefore
+  straddles two different micro-panels whenever `ow > NR`, i.e. at every shape
+  this library targets (LeNet's 28/14, VGG's 32/64, ImageNet's 224). Fusing
+  would also have to emit the `argmax` the backward pass needs, which the tile
+  store has no cheap row/column context for. Pooling stays a separate pass.
 - **Output-stationary `dx` (deleting the `calloc(T * in_dim)`)** — the best
   *idea* an outside review produced, and its ceiling is small enough to state
   before writing it. `tk_linear_backward` parallelizes over output rows `o`, so
