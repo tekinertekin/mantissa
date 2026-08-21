@@ -40,7 +40,7 @@ else
     LIBEXT := so
 endif
 
-.PHONY: test testbp testconv testedge testsimd lib dist example mlp train bench benchbp benchconv vecreport clean
+.PHONY: test testbp testconv testedge testsimd lib dist example mlp train evolve bench benchbp benchconv vecreport clean
 
 test: $(SRC) tests/test_dtypes.c
 	@mkdir -p $(BUILD)
@@ -73,6 +73,15 @@ train: $(SRC) examples/train_xor.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $(BUILD)/train_xor $^ $(LDFLAGS)
 	@./$(BUILD)/train_xor
+
+# Gradient-free training spike: `make evolve` runs the GA arm, `make evolve
+# ARGS=grad` the gradient arm from the same binary, scored by the same
+# yardstick. A feasibility spike, not a supported training path -- the file
+# header explains why its loss ratio does not generalize.
+evolve: $(SRC) examples/neuroevolve_xor.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $(BUILD)/neuroevolve_xor $^ $(LDFLAGS)
+	@./$(BUILD)/neuroevolve_xor $(ARGS)
 
 # Gradient check always runs at float32 (finite differences need precision).
 testbp: $(SRC) tests/test_backprop.c
