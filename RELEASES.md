@@ -6,6 +6,79 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 
 ---
 
+## v0.2.11 — 2026-08-21  (tag `v0.2.11`)
+
+A vector read for tekin32, which was the one storage format that never got one,
+plus build tooling that found it and the honest write-up of four things that
+were measured and not shipped.
+
+**tekin32 now has a NEON loader: GEMV 10.66 → 19.72 GFLOP/s (1.872×), batch
+GEMM 11.65 → 22.20 (1.912×).** It was the only format with neither a vector
+loader nor an auto-vectorized scalar fallback — `TK__LD4` covered float32,
+bfloat16, tekin8, fp4 and fp16 and simply skipped it. (E5M2's absence is
+deliberate: its explicit NEON read measured 0.85-0.87× and was rejected.
+tekin32 had just never been tried.)
+
+tekin32 is 1-7-24, so against float32's 1-8-23 the mantissa drops a bit and the
+exponent bias moves 63 → 127. The normal case needs no reassembly at all:
+leaving tekin32's own exponent in the float32 exponent field and fixing the bias
+with one multiply by 2^64 is exact for every `e <= 126`, and the same trick as
+tekin8's 2^247. Zero falls out as a signed zero from the same expression, which
+matters because padded tails and sparse weights hit it constantly. The mantissa
+is added to the exponent field rather than or-ed into it, so a round-half-to-even
+tie carrying out of bit 23 bumps the exponent for free. Only subnormals and
+inf/nan need selects.
+
+This is the largest of the per-format read wins (tekin8 1.34-1.49×, fp4 ~1.17×)
+and consistently so: at 32 bits there is no table option, so tekin32's scalar
+read was arithmetic *plus* three branches, which is the most headroom any of
+them started from.
+
+**Correctness is a proof, not a sample: all 4,294,967,296 encodings are
+bit-identical to the scalar read.** `make testsimd` carries a resident
+53,248-pattern subset — every exponent against a carry-focused mantissa corpus,
+both signs, each pattern in all four lanes.
+
+`tk_dot` is unchanged bit-for-bit. `tk_linear_forward` does change, because
+`TK__LD4` feeds the 4-row kernel and 4 lanes × 2 chains is a different reduction
+order from 4 scalar accumulators. It is the **more accurate** order: against a
+float64 reference over 64×2048, worst relative error 3.30e-04 → 1.80e-04, mean
+2.18e-06 → 1.53e-06.
+
+**New: `make vecreport`.** A compile-only sweep of clang's
+`-Rpass`/`-Rpass-missed`/`-Rpass-analysis=loop-vectorize` over every kernel and
+all seven dtypes. It is what turned up the tekin32 gap (0 vectorized / 43
+refused, against tekin8's 17/11). Read the triage in `docs/DESIGN.md` before the
+raw counts: roughly three quarters of the refusals are hand-written NEON loops
+or `-funroll-loops` scalar tails, where a refusal is expected and means nothing.
+
+**New: opt-in `LTO=1` and a three-pass `make pgo`.** Both were genuinely absent
+from the Makefile. Both stay out of the default build; for PGO that is a
+correctness point, since a profile gathered on one set of shapes and applied to
+another is the usual way PGO produces regressions.
+
+**New: `make evolve`,** a gradient-free training spike in `examples/`. The
+genome is the parameter vector in the configured storage type, so the population
+never leaves the narrow format and there is no float32 master copy. It reaches
+the gradient arm's loss in 4.3× fewer primitive calls. It is **not** a supported
+training path and its loss margin does not generalize — XOR's MSE optimum sits
+at |w| → ∞, which rewards the one thing a GA does that SGD cannot, and the
+comparison flips at e5m2 and fp4. Read the file header and `docs/DESIGN.md` §6.
+
+**Measured and not shipped**, all four written up in `docs/DESIGN.md` rather
+than left as folklore: FZ/DAZ denormal flushing (there is no denormal penalty on
+Apple Silicon to flush — 0.991× against a 1.003× control); `db` cache-line
+padding (rejected on structure — the contention is two lines per worker, written
+once each); pooling hyper-fusion (blocked by tile geometry, since a 2×2 window
+straddles two output rows `ow` columns apart); and runtime tile autotuning
+(scoped, and not the drop-in it is usually described as). Also sized before
+building: the output-stationary `dx` rewrite's ceiling is `2T/out_dim`, low
+single digits at realistic shapes.
+
+No API change. No behaviour change outside tekin32's reduction order.
+
+---
+
 ## v0.2.10 — 2026-08-01  (tag `v0.2.10`)
 
 fp4 is now actually four bits. Storage change on the block-scaled path only; the
