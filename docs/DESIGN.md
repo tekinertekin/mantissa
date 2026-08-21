@@ -901,3 +901,105 @@ gradients against central finite differences (`(L(w+h)−L(w−h))/2h`) at float
 requiring <1e-2 relative error over all weight and input gradients for tanh,
 sigmoid, relu, and gelu. Finite-difference gradient checking is the standard way
 to prove a hand-written backward pass matches its forward pass.
+
+## 6. Gradient-free training — a spike, and what it does not show
+
+`examples/neuroevolve_xor.c` (`make evolve`) evolves the 2-4-1 XOR MLP's
+parameters with a genetic algorithm instead of back-propagating them. It is a
+feasibility spike, not a supported training path, and the result is written up
+here in both directions because the flattering half does not survive scrutiny.
+
+The motivation was that gradient training here is slow, and that gradient-free
+search ought to pair well with narrow storage: no backward pass means no
+backprop numerics, so weights could stay in the storage format throughout.
+
+**What holds up.**
+
+*The genome never leaves the storage type.* It is the parameter vector itself,
+laid out `[W1|b1|W2|b2]` so each slice is passed to `tk_linear_forward`
+directly — no copy, no conversion, and no float32 master copy anywhere. That is
+a real difference from the gradient path, which needs float32 gradient buffers
+alongside the narrow weights.
+
+*The cost advantage is real when counted in primitive calls rather than
+seconds.* To reach the gradient arm's own 4000-epoch final loss:
+
+| arm | forwards | backwards | sgd_steps | iterations |
+| --- | --- | --- | --- | --- |
+| SGD, 4000 epochs | 32,000 | 32,000 | 64,000 | 4000 |
+| GA | 29,696 | 0 | 0 | 58 generations |
+
+**4.3× fewer primitive calls for the same loss**, and it replicates across
+float32 (58 generations), bfloat16 (61) and tekin8 (58). Primitive-call counts
+are used here deliberately in preference to wall-clock: they are immune to the
+DVFS, thermal and background-load problems that make timing on this machine
+unreliable, and the timings actually taken were contaminated by concurrent load
+and are not reported.
+
+*The memory law is exact.* The population costs `2 · POP · NP ·
+sizeof(tk_scalar_t)`, measured to within one 16 KiB page at 1025 parameters:
+544 / 272 / 128 KiB for float32 / bfloat16 / tekin8, against 512.5 / 256.2 /
+128.1 predicted. The gradient arm is flat in width. So narrow storage cuts the
+GA's dominant cost 4×, which is a sharper statement of the mantissa fit than
+"no backprop numerics". At 17 parameters neither arm is resolvable at all —
+both pin to the process-image floor — which is why the law was measured by
+sweeping width.
+
+**What does not hold up, and is the reason this is not being built out.**
+
+*The headline margin is an artifact of the benchmark.* XOR's MSE optimum sits
+at `|w| → ∞`: driving the sigmoid to saturation is genuinely optimal on four
+noiseless points, and the GA finds it (`|w|max ≈ 21`, outputs exactly 1.0 and
+1.6e-22). SGD's step is proportional to the vanishing sigmoid derivative, so it
+crawls — its tail falls as 1/epochs, needing ~1e11 epochs to match. Two
+controls establish that the GA machinery is doing real work rather than getting
+lucky: random search with the same evaluation budget and no selection stalls at
+0.222 and never solves XOR, and 64-restart SGD at 69× the GA's primitive calls
+reaches only 4.4e-05. But saturation is the *wrong* move on any task with label
+noise or a held-out split, so this measures "the GA exploits an optimum SGD
+cannot reach", not "the GA optimizes better". No number from this task belongs
+in a README.
+
+*The narrow-format comparison flips at the two narrowest formats.* GA against
+the stock gradient recipe, final loss:
+
+| dtype | GA | gradient | |
+| --- | --- | --- | --- |
+| float32 | 3.49e-40 | 7.01e-05 | GA |
+| fp16 | 8.87e-41 | 7.35e-05 | GA |
+| bfloat16 | 1.52e-26 | 5.68e-05 | GA |
+| tekin32 | 3.49e-40 | 7.01e-05 | GA |
+| tekin8 | 5.62e-08 | 9.25e-05 | GA |
+| fp8_e5m2 | 2.29e-04 | 2.01e-04 | gradient |
+| fp4_e2m1 | 7.11e-03 | 6.05e-05 | gradient |
+
+The mechanism is the same one that produces the win. The GA's advantage depends
+on *representing large weights*, and **fp4's `TK_MAX_MAG` is 6.0** — it cannot
+hold the `|w| ≈ 21` the saturation trick needs, so the advantage disappears
+exactly where the format runs out of range. e5m2 has ample range and loses for
+the other reason, two mantissa bits. This is a neat illustration of the
+library's own thesis and a warning: a training method whose advantage rests on
+weight magnitude interacts with the storage format's range, not just its
+precision.
+
+*"Mutation and crossover are cheap elementwise ops" was false as first
+written.* Box-Muller costs three libm calls **per gene** and measured 58% of
+total GA time at 17 parameters and 79% at 257 — the operators dominated the
+population evaluation, inverting the premise. The variance-matched uniform
+perturbation now in the file is 1.6-1.7× faster per generation with convergence
+unchanged (58-61 generations to target against 47-51). Anyone benchmarking a
+GA here will hit this first.
+
+**The open question, and the design that would change it.** Everything hinges
+on whether any of this survives a task with a held-out set and enough
+parameters that `2 · POP` copies hurt. At 100k parameters and POP 64 that is
+~51 MB of population against SGD's ~1.2 MB, and the GA needs a full-training-set
+forward per individual per generation — free on four XOR points, the entire
+budget on MNIST. Generations-to-target stayed flat as the hidden layer widened,
+but that is not evidence about dimension scaling: a wider net on four noiseless
+points is an *easier* fit. An ES-style single-parent form (Salimans et al.,
+2017) needs no crossover and no population *storage* at all — perturbations
+regenerate from seeds — which would collapse the memory law to O(1) and is
+probably the variant worth testing next. Population evaluation is also
+embarrassingly parallel and the spike is serial, so the ~10× there is real but
+unclaimed; it cannot pay back a 64× data-traffic cost on its own.
