@@ -751,19 +751,56 @@ threshold.
   narrow-read machinery from `ops.c`*, on the reasoning that `ops.c` already
   has `TK__LD4`, the TBL loaders and all seven dtypes while `conv.c` is the one
   file still hard-wired to float32. **The premise is wrong, and it changes the
-  estimate.** Counted: `conv.c` contains 281 occurrences of `float` and
-  **zero** of `tk_scalar_t`, `TK_TO_FLOAT` or `TK_FROM_FLOAT` — it shares
-  nothing at all with the narrow path. Worse, the loaders are not reachable:
-  they are `static inline` *inside* `ops.c` because they are only ever called
-  from the dot kernel, which is exactly why `tests/test_simd.c` `#include`s
-  `../src/ops.c` rather than a header, and says so. So the work is not a port;
-  it is (1) extract the loaders into a shared internal header — the same
-  seam as the family-layering split — then (2) thread a storage type through
-  the conv driver, the two packers and the micro-kernels, and (3) decide what
-  happens to the public API, since all **12** `TK_API` entry points in
-  `conv.h` take `const float *` and a narrow kernel needs a `tk_scalar_t`
-  entry point beside each one. Step (3) is a public-API decision and is what
-  actually gates this, not the kernel work.
+  estimate.** Counted with `grep -ow float src/conv.c | wc -l`: `conv.c`
+  contains **331** whole-word occurrences of `float` and **zero** of
+  `tk_scalar_t`, `TK_TO_FLOAT` or `TK_FROM_FLOAT` — it shares nothing at all
+  with the narrow path. (Quote that command, not `grep -c`, which counts
+  matching *lines* — 281 — nor a bare `grep -o`, which reaches 352 by also
+  matching inside `float32`.) So the work is a numerics rewrite, not a port,
+  and it has three parts:
+
+  1. **Extract the loaders into a shared internal header — DONE**, as
+     `src/internal/dtype_load.h`. They had been `static inline` inside `ops.c`,
+     which in C means reachable from exactly one translation unit: that is why
+     `conv.c` could not use them and why `tests/test_simd.c` had to
+     `#include "../src/ops.c"` wholesale. Verified behaviour-neutral — `ops.o`
+     is byte-identical at all seven dtypes.
+  2. **Thread a storage type through the conv driver, both packers and the
+     micro-kernels.** Not done, and the bulk of the effort, across those 331
+     sites.
+  3. **The public API: decided — parallel `tk_scalar_t` entry points beside the
+     existing `_f32` ones**, e.g. `tk_conv2d_forward` next to
+     `tk_conv2d_forward_f32`. Additive, so nothing breaks; it adds no
+     object-lifetime concept to a library that has none; and it is the ordinary
+     C numeric-library convention, the same split BLAS makes between `sgemm`
+     and `dgemm`. It still gets the narrow-once-at-load property, because the
+     *caller* narrows once and hands over narrow pointers. A prepare/pack
+     handle can be layered on top later for the statically-packed-weights item
+     without breaking anything.
+
+     An opaque prepare-once handle was considered first and rejected. Its main
+     argument was that it would follow an existing
+     `prepare_blocked`/`PreparedBlocked` precedent — **and that precedent does
+     not exist in the C library.** `src/` and `include/` contain no
+     `prepare`/`prepared` symbol whatsoever; what exists is
+     `tk_quantize_blocked` and `tk_linear_forward_blocked`, neither returning a
+     handle, and the packers that do exist (`convg_pack_A`, `convg_pack_run`,
+     `convg_pack_B`, `convb_pack_dzT`, `convb_pack_colsT`, `convb_pack_Kt`) are
+     per-call `static void` internals taking `const float *restrict`. The
+     `prepare`/`Prepared` pattern lives only in the **Python binding**. So that
+     option meant inventing a lifetime-managed handle API rather than following
+     one — a materially worse trade than it appeared.
+
+  **Why part 2 is deferred, and the honest reason to do it later.** The payoff
+  is *not* performance. It is product consistency: mantissa presents itself as
+  a low-precision engine, yet a CNN built at `TK_DTYPE=4` silently gets 1-byte
+  dense weights and 4-byte conv weights, because conv ignores the storage type
+  altogether. That inconsistency is the reason to fix it. The memory saving is
+  real in principle but should be claimed cautiously — the closest prior
+  prediction, −21% peak RSS on the CNN figures, **failed to materialize**,
+  because interpreter and data dominated the footprint. So: high effort, a
+  memory win of unproven size, and a genuine consistency argument. Worth a day
+  eventually, with that expectation set rather than a performance one.
 - **Hyper-fusion: folding max-pooling into the conv tile store** — rejected on
   tile geometry, which is decidable by reading the packer and needs no
   measurement. The mechanism exists (bias and activation already fold into the
@@ -815,7 +852,22 @@ threshold.
   packing loops. Meanwhile the cheap version — autotuning only the parameters
   that are already runtime-safe, `NC` and `PB` — aims at values this file
   records as **swept 128/256/512 and flat within noise**, so its expected
-  payoff is about zero. Needs a decision on (a) vs (b) before any code.
+  payoff is about zero.
+
+  **Decided: not building it.** The numbers settle it rather than taste. The
+  tile parameters that are cheap to tune are *flat within noise* (`NC` at
+  128/256/512), and the one that is not flat is worth **~8%** (8×12 against
+  6×16 on this M4). Against that, an autotuner's entire value proposition is
+  portability to hardware that **cannot be measured here** — there is no x86
+  machine available, the same constraint that leaves AVX-512 unshippable. So
+  building it means paying a hot-code-size multiplier plus a
+  where-does-the-cached-winner-live persistence mechanism, in order to chase 8%
+  on machines whose behaviour we could not verify. That contradicts the rule
+  the rest of this section is built on: an unverifiable win is unshippable.
+  The compile-time alternates stay exactly as they are — `TK_CONV_TILE_8X12`
+  already keeps the loser buildable so anyone on different silicon can
+  re-measure the choice in one build flag, which is the cheap 90% of what an
+  autotuner would provide.
 - **Cache-line padding of `db` to defeat false sharing** in `bwd_range` —
   rejected on structure, before spending a measurement on it. `db[o] = dz` is
   the only `db` write, `tk_parallel_for` hands each worker a *contiguous*
