@@ -1,13 +1,17 @@
 /* Vectorised narrow reads must agree with the scalar reads bit-for-bit.
  *
- * The NEON loaders are static inline inside ops.c because they are only ever
- * called from the dot kernel, so this test includes that translation unit
- * rather than a copy of the arithmetic -- a copy could drift from what the
- * library actually compiles. Build it once per storage type; the body compiles
- * to a skip for types that have no vectorised loader. */
-#include "../src/ops.c"
+ * This tests the loaders the library actually compiles, not a copy of the
+ * arithmetic that could drift from them -- so it includes the same internal
+ * header ops.c and conv.c include, rather than re-deriving the reads. It used
+ * to `#include "../src/ops.c"` instead, because the loaders were static inline
+ * in that translation unit and unreachable any other way; the header removed
+ * that need. Build it once per storage type; the body compiles to a skip for
+ * types that have no vectorised loader. */
+#include "../src/internal/dtype_load.h"
+#include "ops.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #if defined(TK_HAVE_NEON_FP4)
 /* Only sixteen distinct inputs, but the stored byte carries the value in its low

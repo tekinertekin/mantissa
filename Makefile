@@ -28,9 +28,6 @@ ifeq ($(LTO),1)
 endif
 
 SRC     := src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c src/conv.c
-# test_simd.c includes src/ops.c directly to reach its static inline loaders,
-# so it must not also link the standalone object.
-SRC_NO_OPS := src/dtypes.c src/activations.c src/loss.c src/backprop.c src/pool.c src/conv.c
 BUILD   := build
 
 UNAME_S := $(shell uname -s)
@@ -98,8 +95,10 @@ testconv: $(SRC) tests/test_conv.c
 	@./$(BUILD)/test_conv
 
 # Vectorised narrow reads vs the scalar reads, bit-for-bit. Runs over the
-# storage types that have a NEON loader; DTYPE selects which.
-testsimd: $(SRC_NO_OPS) tests/test_simd.c
+# storage types that have a NEON loader; DTYPE selects which. Links the normal
+# source list: the loaders come from src/internal/dtype_load.h, so this no
+# longer has to include (and therefore exclude) ops.c itself.
+testsimd: $(SRC) tests/test_simd.c
 	@mkdir -p $(BUILD)
 	$(CC) -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
 	      -Iinclude -Isrc -DTK_DTYPE=$(DTYPE) -o $(BUILD)/test_simd $^ $(LDFLAGS)
