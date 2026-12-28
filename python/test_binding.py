@@ -201,13 +201,17 @@ def test_trainer_margins(tk):
     tr = tk.trainer(w, X, t, ns, 1, idim)
     out = np.empty(ns, dtype=np.float32)
     r = tr.margins(out)
-    # margins() is the same GEMV with X as the weight matrix and w as the
-    # input — literally the same C call, so bit-identical, storage dtype
-    # included.
-    ref = np.array(tk.linear_forward(X, w, None, ns, idim, IDENTITY),
-                   dtype=np.float32)
-    check(r is out and np.array_equal(out, ref),
-          "margins(): bit-identical to the swapped linear_forward GEMV")
+    ref = X.reshape(ns, idim).astype(np.float64) @ w.astype(np.float64)
+    check(r is out and np.allclose(out, ref, rtol=1e-6, atol=1e-6),
+          "margins(): matches the float64 reference to float32 precision")
+
+    # 2 * 2.003 - 4 is positive in float32 and exactly 0 once 2.003 has been
+    # rounded to bfloat16, which used to change the predicted class.
+    near = np.empty(1, np.float32)
+    tk.trainer(np.array([2.0], np.float32), np.array([2.003], np.float32),
+               np.ones(1, np.float32), 1, 1, 1).margins(near)
+    check(near[0] == np.float32(2.0) * np.float32(2.003),
+          "margins(): no storage-dtype rounding near the boundary")
 
     W3 = np.zeros(3 * idim, dtype=np.float32)
     tr3 = tk.trainer(W3, X, np.zeros(ns * 3, np.float32), ns, 3, idim)

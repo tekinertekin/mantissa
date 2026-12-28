@@ -922,12 +922,15 @@ class Trainer:
         layers only: with out_dim == 1 the whole batch is one row-parallel GEMV
         (X as the weight matrix, w as the input). The caller adds its scalar
         bias — one vectorized add — and keeps full control of the comparison
-        (the post-epoch convergence count this exists for)."""
+        (the post-epoch convergence count this exists for).
+
+        Pure float32, like the epochs it judges: rounding X and w through the
+        storage dtype here would flip the sign of samples near the boundary."""
         if self.out_dim != 1:
             raise ValueError(f"margins() needs out_dim == 1, got {self.out_dim}")
         yp = _bind_c_float(out, self.n_samples, "out")
-        self._lib.tk_linear_forward_f32(self._Xp, self._Wp, None, yp,
-                                        self.n_samples, self.in_dim, IDENTITY)
+        self._lib.tk_linear_forward_batch_f32(self._Xp, self._Wp, None, None, yp,
+                                              1, self.n_samples, self.in_dim, IDENTITY)
         return out
 
 
