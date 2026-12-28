@@ -268,10 +268,10 @@ work threshold) so the pool never hurts the millions-of-small-calls case; set
 function pointer ~7× for `relu` and ~1.5× for `sigmoid` on Apple Silicon —
 on the x86 CI runner the gap shrinks to ≤1.2× (parity on some cases), so the
 win is real but platform-dependent. The inline `switch`
-vectorizes (`relu` compiles to a single `fmax` per lane); an indirect call per
+vectorizes (`relu` compiles to one compare and one select per lane); an indirect call per
 element does not. So `tk_activate` keeps the `switch`, and the function-pointer
 API (`tk_act_resolve`) is reserved for genuinely pluggable dispatch. The
-`step`/`sign`/`relu` kernels themselves are branchless (sign-bit read, `fmax`,
+`step`/`sign`/`relu` kernels themselves are branchless (sign-bit read, compare-and-select,
 `copysign`), each picked by benchmark over the obvious comparison. *Measure,
 don't assume.*
 

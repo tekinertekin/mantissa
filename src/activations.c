@@ -4,7 +4,7 @@
 float tk_act_identity(float z) { return z; }
 float tk_act_step(float z)     { return 1.0f - (float)(tk__act_f2u(z) >> 31); }
 float tk_act_sign(float z)     { return copysignf(1.0f, z); }
-float tk_act_relu(float z)     { return fmaxf(z, 0.0f); }
+float tk_act_relu(float z)     { return tk__relu(z); }
 float tk_act_sigmoid(float z)  { return tk__sigmoid(z); }
 float tk_act_tanh(float z)     { return tk__tanh(z); }
 float tk_act_gelu(float z) {

@@ -578,7 +578,7 @@ static void convg_store(const float *restrict Ct, float *Z, float *Y,
                 case TK_ACT_RELU:
                     for (int t = 0; t < chunk; t++) {
                         const float z = src[t] + b;
-                        zr[t] = z; yr[t] = __builtin_fmaxf(z, 0.0f);
+                        zr[t] = z; yr[t] = tk__relu(z);
                     }
                     break;
                 case TK_ACT_IDENTITY:
@@ -597,7 +597,7 @@ static void convg_store(const float *restrict Ct, float *Z, float *Y,
                 switch (act) {
                 case TK_ACT_RELU:
                     for (int t = 0; t < chunk; t++)
-                        yr[t] = __builtin_fmaxf(src[t] + b, 0.0f);
+                        yr[t] = tk__relu(src[t] + b);
                     break;
                 case TK_ACT_IDENTITY:
                     for (int t = 0; t < chunk; t++) yr[t] = src[t] + b;
@@ -722,7 +722,7 @@ static void convb_dz_worker(void *pv, int s0, int s1, int worker) {
             switch (c->act) {
             case TK_ACT_RELU:
                 for (int p = 0; p < g->npatch; p++) {
-                    const float v = zr[p] > 0.0f ? dyr[p] : 0.0f;
+                    const float v = zr[p] <= 0.0f ? 0.0f : dyr[p];
                     dzr[p] = v; bsum += v;
                 }
                 break;

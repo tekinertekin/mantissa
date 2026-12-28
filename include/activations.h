@@ -34,6 +34,11 @@ static inline float tk__gelu(float z) {
     return 0.5f * z * (1.0f + tk__tanh(tk__gelu_k(z)));
 }
 
+/* relu that keeps nan: fmaxf(nan, 0) is 0, which made a diverged layer look
+ * like a dead one and left the loss finite. Every other input gives the same
+ * bits, -0 -> +0 included, and it still lowers to one compare and one select. */
+static inline float tk__relu(float z) { return z <= 0.0f ? 0.0f : z; }
+
 /* Shared by every layer type this library will feed: perceptron (step/sign),
  * MLP/RNN (relu/tanh/sigmoid), LSTM/GRU gates (sigmoid/tanh), Transformer (gelu). */
 typedef enum {
@@ -70,10 +75,9 @@ static inline float tk_act_scalar(float z, tk_activation_t a) {
         /* Read the sign bit directly instead of comparing: measured ~40% faster
          * than `z >= 0 ? 1 : 0` in a vectorized loop (see bench). */
         case TK_ACT_STEP:    return 1.0f - (float)(tk__act_f2u(z) >> 31);
-        /* copysign / fmax lower to a single bitwise/max instruction and
-         * vectorize; branchless. */
+        /* copysign lowers to a single bitwise instruction; branchless. */
         case TK_ACT_SIGN:    return __builtin_copysignf(1.0f, z);
-        case TK_ACT_RELU:    return __builtin_fmaxf(z, 0.0f);
+        case TK_ACT_RELU:    return tk__relu(z);
         case TK_ACT_SIGMOID: return tk__sigmoid(z);
         case TK_ACT_TANH:    return tk__tanh(z);
         case TK_ACT_GELU:    return tk__gelu(z);
@@ -89,7 +93,7 @@ TK_API void tk_activate(float *y, int n, tk_activation_t a);
  * forward-only perceptron. */
 static inline float tk_act_grad_scalar(float z, tk_activation_t a) {
     switch (a) {
-        case TK_ACT_RELU:    return z > 0.0f ? 1.0f : 0.0f;
+        case TK_ACT_RELU:    return z <= 0.0f ? 0.0f : 1.0f;   /* nan: 1 */
         case TK_ACT_SIGMOID: { float s = tk__sigmoid(z); return s * (1.0f - s); }
         case TK_ACT_TANH:    { float t = tk__tanh(z); return 1.0f - t * t; }
         case TK_ACT_GELU: {

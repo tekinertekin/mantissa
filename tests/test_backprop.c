@@ -427,6 +427,16 @@ static void test_backward_null_db(void) {
              "db=NULL leaves dW/dx bit-identical to the db!=NULL call");
 }
 
+static void test_relu_keeps_nan(void) {
+    float v[4] = { NAN, -1.0f, 2.0f, -0.0f };
+    tk_activate(v, 4, TK_ACT_RELU);
+    check_ok(isnan(v[0]) && v[1] == 0.0f && v[2] == 2.0f && !signbit(v[3]),
+             "relu: nan stays nan, finite values unchanged");
+    check_ok(isnan(tk_act_relu(NAN)) && tk_act_grad_scalar(NAN, TK_ACT_RELU) == 1.0f
+             && tk_act_grad_scalar(0.0f, TK_ACT_RELU) == 0.0f,
+             "relu: nan passes its gradient on, z == 0 still gives 0");
+}
+
 int main(void) {
     printf("Backprop gradient check (float32, central differences):\n");
     check_layer(TK_ACT_TANH,    "tanh");
@@ -437,6 +447,7 @@ int main(void) {
     test_sgd_reduces_loss();
     test_empty_batch();
     test_bce();
+    test_relu_keeps_nan();
     test_dropout();
     test_train_epoch_matches_step();
     test_train_epoch_order();
