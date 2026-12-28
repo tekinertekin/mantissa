@@ -453,7 +453,7 @@ def test_prepared_is_a_snapshot(tk):
         live = b.copy()
         other = make(W, 6, 40, bias=live)
         live += 100.0
-        check(np.array_equal(layer.forward(x), other.forward(x)),
+        check(np.array_equal(layer.forward(x, IDENTITY), other.forward(x, IDENTITY)),
               f"{make.__name__}: changing bias later does not reach the layer")
 
 
