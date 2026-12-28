@@ -1676,8 +1676,22 @@ float tk_softmax_xent_f32(const float *logits, const int32_t *labels,
     return (float)(sum / n);
 }
 
+typedef struct { float *W; const float *dW; float lr; } tk_sgd_ctx;
+
+static void sgd_worker(void *p, int b, int e, int worker) {
+    (void)worker;
+    const tk_sgd_ctx *c = (const tk_sgd_ctx *)p;
+    float *restrict W = c->W;
+    const float *restrict dW = c->dW;
+    const float lr = c->lr;
+    for (int i = b; i < e; i++) W[i] -= lr * dW[i];
+}
+
 void tk_sgd_update_f32(float *W, const float *dW, int n, float lr) {
-    for (int i = 0; i < n; i++) W[i] -= lr * dW[i];
+    tk_sgd_ctx c = { W, dW, lr };
+    const int T = tk_threads_for((size_t)(n > 0 ? n : 0), TK_MT_FULL_GEMV / 2);
+    if (T > 1) tk_parallel_for_n(n, 16, T, sgd_worker, &c);
+    else       sgd_worker(&c, 0, n, 0);
 }
 
 void tk_sgd_update_list_f32(float *const *Ws, const float *const *dWs,

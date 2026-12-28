@@ -643,6 +643,19 @@ static void test_maxpool_reference(void) {
     check_ok(bad == 0, "maxpool: 16 window/stride pairs match the reference (%d wrong)", bad);
 }
 
+static void test_sgd_threaded(void) {
+    enum { N = (1 << 19) + 5 };              /* past the threading threshold */
+    float *W = malloc(N * sizeof *W), *dW = malloc(N * sizeof *dW), *R = malloc(N * sizeof *R);
+    int bad = 0;
+    if (W && dW && R) {
+        for (int i = 0; i < N; i++) { W[i] = R[i] = 1.0f + (float)(i % 97); dW[i] = (float)(i % 13); }
+        tk_sgd_update_f32(W, dW, N, 0.5f);
+        for (int i = 0; i < N; i++) bad += W[i] != R[i] - 0.5f * dW[i];
+    } else bad = -1;
+    check_ok(bad == 0, "sgd over %d values: %d wrong", N, bad);
+    free(W); free(dW); free(R);
+}
+
 int main(void) {
     printf("Conv/pool/dense-batch gradient check (float32, central differences):\n");
 
@@ -681,6 +694,7 @@ int main(void) {
 
     test_dense_leftover_rows();
     test_maxpool_reference();
+    test_sgd_threaded();
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }
