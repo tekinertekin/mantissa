@@ -580,6 +580,32 @@ static void test_sgd_update_list(void) {
              "list update matches per-tensor update for both tensors");
 }
 
+/* Leftover rows (out_dim % 4) share the 4-row kernel: row o must not depend on
+ * how many rows follow it, and layers under four outputs must match a plain dot. */
+static void test_dense_leftover_rows(void) {
+    enum { N = 3, IN = 37, OMAX = 11 };
+    float W[OMAX * IN], X[N * IN], b[OMAX], full[N * OMAX], Y[N * OMAX], Z[N * OMAX];
+    tk_rng rng = tk_rng_seed(97);
+    fill_rand(W, OMAX * IN, &rng, 1.0f);
+    fill_rand(X, N * IN, &rng, 1.0f);
+    fill_rand(b, OMAX, &rng, 1.0f);
+    tk_linear_forward_batch_f32(W, X, b, NULL, full, N, OMAX, IN, TK_ACT_RELU);
+    int same = 1; float worst = 0.0f;
+    for (int out = 1; out <= OMAX; out++) {
+        tk_linear_forward_batch_f32(W, X, b, Z, Y, N, out, IN, TK_ACT_RELU);
+        for (int s = 0; s < N; s++)
+            for (int o = 0; o < out; o++) {
+                double ref = b[o];
+                for (int i = 0; i < IN; i++) ref += (double)W[o * IN + i] * X[s * IN + i];
+                const float e = fabsf((float)ref - Z[s * out + o]);
+                if (e > worst) worst = e;
+                if (out >= 4 && Y[s * out + o] != full[s * OMAX + o]) same = 0;
+            }
+    }
+    check_ok(same, "dense forward: a row's bits do not depend on out_dim (4..%d)", OMAX);
+    check_ok(worst < 2e-6f, "dense forward: out_dim 1..%d matches float64 (max err %.1e)", OMAX, worst);
+}
+
 int main(void) {
     printf("Conv/pool/dense-batch gradient check (float32, central differences):\n");
 
@@ -616,6 +642,7 @@ int main(void) {
     test_upsample_adjoint();
     test_conv_training_reduces_loss();
 
+    test_dense_leftover_rows();
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }

@@ -106,18 +106,31 @@ static void tk__dot4_f32(const float *restrict W, int in,
     out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
 }
 
-/* Single-row f32 dot (block tail); four accumulators, same as tk_dot. */
+/* Single-row f32 dot, for layers with fewer than four outputs. */
 static float tk__dot1_f32(const float *restrict w, const float *restrict x,
                           int in) {
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s = 0.0f;
     int i = 0;
+#if defined(__aarch64__)
+    float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
+    for (; i + 16 <= in; i += 16) {
+        a = vfmaq_f32(a, vld1q_f32(w + i),      vld1q_f32(x + i));
+        b = vfmaq_f32(b, vld1q_f32(w + i + 4),  vld1q_f32(x + i + 4));
+        c = vfmaq_f32(c, vld1q_f32(w + i + 8),  vld1q_f32(x + i + 8));
+        d = vfmaq_f32(d, vld1q_f32(w + i + 12), vld1q_f32(x + i + 12));
+    }
+    for (; i + 4 <= in; i += 4) a = vfmaq_f32(a, vld1q_f32(w + i), vld1q_f32(x + i));
+    s = vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     for (; i + 4 <= in; i += 4) {
         s0 += w[i + 0] * x[i + 0];
         s1 += w[i + 1] * x[i + 1];
         s2 += w[i + 2] * x[i + 2];
         s3 += w[i + 3] * x[i + 3];
     }
-    float s = (s0 + s1) + (s2 + s3);
+    s = (s0 + s1) + (s2 + s3);
+#endif
     for (; i < in; i++) s += w[i] * x[i];
     return s;
 }
@@ -140,6 +153,20 @@ static void conv_gemm(const float *restrict K, const float *restrict cols,
                 Ys[(size_t)(oc + k) * npatch + p] = tk_act_scalar(z, act);
             }
         }
+    }
+    if (oc < out_c && out_c >= 4) {               /* 1..3 left, as linb_fwd_range */
+        const int st = out_c - 4;
+        for (int p = 0; p < npatch; p++) {
+            float s[4];
+            tk__dot4_f32(K + (size_t)st * kdim, kdim,
+                         cols + (size_t)p * kdim, s);
+            for (int k = oc - st; k < 4; k++) {
+                const float z = s[k] + (bias ? bias[st + k] : 0.0f);
+                if (Zs) Zs[(size_t)(st + k) * npatch + p] = z;
+                Ys[(size_t)(st + k) * npatch + p] = tk_act_scalar(z, act);
+            }
+        }
+        return;
     }
     for (; oc < out_c; oc++) {
         const float *restrict kr = K + (size_t)oc * kdim;
@@ -1379,7 +1406,24 @@ static void linb_fwd_range(const float *restrict W, const float *restrict X,
             }
         }
     }
-    for (; o < o1; o++) {
+    /* 1..3 rows left: compute the four rows ending at o1 and store the new
+     * ones. The 4-row kernel is several times faster than a single-row dot, and
+     * a row's result does not depend on where a thread's range ended. */
+    if (o < o1 && o1 >= 4) {
+        const int st = o1 - 4;
+        for (int s = 0; s < n; s++) {
+            float r[4];
+            tk__dot4_f32(W + (size_t)st * in_dim, in_dim,
+                         X + (size_t)s * in_dim, r);
+            for (int k = o - st; k < 4; k++) {
+                const float z = r[k] + (bias ? bias[st + k] : 0.0f);
+                if (Z) Z[(size_t)s * out_dim + st + k] = z;
+                Y[(size_t)s * out_dim + st + k] = tk_act_scalar(z, act);
+            }
+        }
+        return;
+    }
+    for (; o < o1; o++) {                         /* fewer than four outputs */
         const float *restrict wr = W + (size_t)o * in_dim;
         const float b = bias ? bias[o] : 0.0f;
         for (int s = 0; s < n; s++) {
