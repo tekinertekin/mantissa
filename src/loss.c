@@ -24,3 +24,18 @@ float tk_loss(const float *y, const float *target, float *grad, int n, tk_loss_t
     }
     return sum * inv;
 }
+
+float tk_bce_logits(const float *z, const float *target, float *dz, int n) {
+    if (n <= 0) return 0.0f;
+    const float inv = 1.0f / (float)n;
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) {
+        const float t = target[i];
+        /* log(1 + e^z) - t z, with e^-|z| so nothing overflows */
+        const float e = expf(-fabsf(z[i]));
+        sum += fmaxf(z[i], 0.0f) - z[i] * t + log1pf(e);
+        const float p = z[i] >= 0.0f ? 1.0f / (1.0f + e) : e / (1.0f + e);
+        dz[i] = (p - t) * inv;
+    }
+    return (float)(sum / n);
+}

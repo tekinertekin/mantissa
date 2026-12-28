@@ -427,6 +427,29 @@ static void test_backward_null_db(void) {
              "db=NULL leaves dW/dx bit-identical to the db!=NULL call");
 }
 
+static void test_bce_logits(void) {
+    float z[6] = { 20.0f, -20.0f, 100.0f, -100.0f, 0.7f, -1.3f };
+    const float t[6] = { 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f };
+    float dz[6], scratch[6];
+    float L = tk_bce_logits(z, t, dz, 6);
+    check_ok(fabsf(dz[0] * 6 - 1.0f) < 1e-6f && fabsf(dz[1] * 6 + 1.0f) < 1e-6f,
+             "bce_logits: confidently wrong outputs keep a full gradient");
+    check_ok(isfinite(L) && dz[2] == 0.0f && fabsf(dz[3] * 6 + 1.0f) < 1e-6f,
+             "bce_logits: |z| = 100 stays finite (loss %.3f)", L);
+    check_ok(fabsf(L - (20 + 20 + 0 + 100 + 0.403186f + 0.241008f) / 6) < 1e-3f,
+             "bce_logits: loss matches the closed form");
+    float worst = 0.0f;
+    for (int k = 4; k < 6; k++) {
+        const float h = 1e-2f, z0 = z[k];
+        float one[2] = { z0 + h, z0 - h }, tk1[2] = { t[k], t[k] };
+        const float Lp = tk_bce_logits(one, tk1, scratch, 1);
+        const float Lm = tk_bce_logits(one + 1, tk1, scratch, 1);
+        const float e = fabsf((Lp - Lm) / (2 * h) - dz[k] * 6);
+        if (e > worst) worst = e;
+    }
+    check_ok(worst < 1e-3f, "bce_logits gradcheck max error %.2e", worst);
+}
+
 static void test_relu_keeps_nan(void) {
     float v[4] = { NAN, -1.0f, 2.0f, -0.0f };
     tk_activate(v, 4, TK_ACT_RELU);
@@ -447,6 +470,7 @@ int main(void) {
     test_sgd_reduces_loss();
     test_empty_batch();
     test_bce();
+    test_bce_logits();
     test_relu_keeps_nan();
     test_dropout();
     test_train_epoch_matches_step();
