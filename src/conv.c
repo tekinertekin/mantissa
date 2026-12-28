@@ -1447,6 +1447,42 @@ void tk_linear_forward_batch_f32(const float *W, const float *X,
                    (tk_activation_t)act);
 }
 
+/* t + a*b with the rounding pinned: fused where the target has the instruction.
+ * Left to the compiler, the vector body fused and the scalar tail did not. */
+#if defined(__aarch64__)
+#define TK__MADD(t, a, b) __builtin_fmaf((a), (b), (t))
+#else
+#define TK__MADD(t, a, b) ((t) + (a) * (b))
+#endif
+
+/* d[i] += sum_k g[k] * v[k][i], four samples (or rows) at a time. The updates are
+ * chained in sample order, so the bits are those of four separate passes, but d
+ * is loaded and stored once instead of four times. A zero g goes through the
+ * one-at-a-time form, which skips it: 0 * inf would turn d into nan. */
+static void linb_axpy4(float *restrict d, const float *const v[4],
+                       const float g[4], int n) {
+    if (g[0] == 0.0f || g[1] == 0.0f || g[2] == 0.0f || g[3] == 0.0f) {
+        for (int k = 0; k < 4; k++) {
+            if (g[k] == 0.0f) continue;
+            const float *restrict vk = v[k];
+            const float gk = g[k];
+            for (int i = 0; i < n; i++) d[i] = TK__MADD(d[i], gk, vk[i]);
+        }
+        return;
+    }
+    const float *restrict a = v[0], *restrict b = v[1],
+                *restrict c = v[2], *restrict e = v[3];
+    const float g0 = g[0], g1 = g[1], g2 = g[2], g3 = g[3];
+    for (int i = 0; i < n; i++) {
+        float t = d[i];
+        t = TK__MADD(t, g0, a[i]);
+        t = TK__MADD(t, g1, b[i]);
+        t = TK__MADD(t, g2, c[i]);
+        t = TK__MADD(t, g3, e[i]);
+        d[i] = t;
+    }
+}
+
 /* dW rows [o0, o1) + db, summed over the batch (rows disjoint, no locking). */
 static void linb_bwd_rows(const float *restrict X, const float *restrict Z,
                           const float *restrict dY,
@@ -1457,13 +1493,24 @@ static void linb_bwd_rows(const float *restrict X, const float *restrict Z,
         float *restrict dwr = dW + (size_t)o * in_dim;
         memset(dwr, 0, (size_t)in_dim * sizeof(float));
         float bsum = 0.0f;
-        for (int s = 0; s < n; s++) {
+        int s = 0;
+        for (; s + 4 <= n; s += 4) {
+            float g[4]; const float *v[4];
+            for (int k = 0; k < 4; k++) {
+                const size_t at = (size_t)(s + k) * out_dim + o;
+                g[k] = dY[at] * tk_act_grad_scalar(Z[at], act);
+                v[k] = X + (size_t)(s + k) * in_dim;
+            }
+            for (int k = 0; k < 4; k++) bsum += g[k];
+            linb_axpy4(dwr, v, g, in_dim);
+        }
+        for (; s < n; s++) {
             const float g = dY[(size_t)s * out_dim + o]
                           * tk_act_grad_scalar(Z[(size_t)s * out_dim + o], act);
             bsum += g;
             if (g == 0.0f) continue;
             const float *restrict xs = X + (size_t)s * in_dim;
-            for (int i = 0; i < in_dim; i++) dwr[i] += g * xs[i];
+            for (int i = 0; i < in_dim; i++) dwr[i] = TK__MADD(dwr[i], g, xs[i]);
         }
         if (db) db[o] = bsum;
     }
@@ -1477,12 +1524,22 @@ static void linb_bwd_dx(const float *restrict W, const float *restrict Z,
     for (int s = s0; s < s1; s++) {
         float *restrict dxs = dX + (size_t)s * in_dim;
         memset(dxs, 0, (size_t)in_dim * sizeof(float));
-        for (int o = 0; o < out_dim; o++) {
+        const size_t row = (size_t)s * out_dim;
+        int o = 0;
+        for (; o + 4 <= out_dim; o += 4) {
+            float g[4]; const float *v[4];
+            for (int k = 0; k < 4; k++) {
+                g[k] = dY[row + o + k] * tk_act_grad_scalar(Z[row + o + k], act);
+                v[k] = W + (size_t)(o + k) * in_dim;
+            }
+            linb_axpy4(dxs, v, g, in_dim);
+        }
+        for (; o < out_dim; o++) {
             const float g = dY[(size_t)s * out_dim + o]
                           * tk_act_grad_scalar(Z[(size_t)s * out_dim + o], act);
             if (g == 0.0f) continue;
             const float *restrict wr = W + (size_t)o * in_dim;
-            for (int i = 0; i < in_dim; i++) dxs[i] += g * wr[i];
+            for (int i = 0; i < in_dim; i++) dxs[i] = TK__MADD(dxs[i], g, wr[i]);
         }
     }
 }
