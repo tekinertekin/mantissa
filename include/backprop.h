@@ -102,6 +102,7 @@ TK_API float tk_train_epoch_f32(float *W, float *bias,
  *              materializing permuted copies of X and targets every epoch;
  *              the weight trajectory is bit-identical to running
  *              tk_train_epoch_f32 on rows permuted by the same sequence.
+ *              An index outside [0, n_samples) returns NaN and trains nothing.
  *   mistakes : if non-NULL, set to the number of (sample, output row) pairs
  *              whose pre-activation disagreed with the target's sign
  *              (target*z <= 0), evaluated PRE-update as each sample is
@@ -125,7 +126,7 @@ TK_API float tk_train_epoch_order_f32(float *W, float *bias,
  * end to end, no storage-dtype quantization, one FFI crossing per epoch.
  * Returns the number of mistakes (row updates) this epoch; 0 means the data
  * was separated this pass (Novikoff, 1962, bounds the total on separable
- * data). */
+ * data), and -1 means `order` held an index outside [0, n_samples). */
 TK_API int tk_perceptron_epoch_f32(float *W, float *bias,
                                    const float *X, const float *targets,
                                    int n_samples, int out_dim, int in_dim,

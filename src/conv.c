@@ -1506,6 +1506,8 @@ void tk_linear_backward_batch_f32(const float *W, const float *X,
 float tk_softmax_xent_f32(const float *logits, const int32_t *labels,
                           float *dlogits, int n, int classes) {
     if (n <= 0 || classes <= 0) return 0.0f;
+    for (int s = 0; s < n; s++)                   /* checked before any write */
+        if (labels[s] < 0 || labels[s] >= classes) return NAN;
     const float invn = 1.0f / (float)n;
     double sum = 0.0;                             /* mean over n: f64 keeps it exact */
     for (int s = 0; s < n; s++) {

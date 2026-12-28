@@ -333,6 +333,13 @@ static float tk__train_step_count_f32(float *W, float *bias,
     return loss * inv;
 }
 
+/* Checked before the first update, so a bad index cannot leave W half-trained. */
+static int tk__order_ok(const int32_t *order, int n) {
+    int bad = 0;
+    if (order) for (int s = 0; s < n; s++) bad |= order[s] < 0 || order[s] >= n;
+    return !bad;
+}
+
 float tk_train_epoch_order_f32(float *W, float *bias,
                                const float *X, const float *targets,
                                int n_samples, int out_dim, int in_dim,
@@ -340,6 +347,7 @@ float tk_train_epoch_order_f32(float *W, float *bias,
                                const int32_t *order, int *mistakes) {
     if (mistakes) *mistakes = 0;
     if (n_samples <= 0) return 0.0f;
+    if (!tk__order_ok(order, n_samples)) return NAN;
     double sum = 0.0;                           /* mean over n: f64 keeps it exact */
     for (int s = 0; s < n_samples; s++) {
         const size_t idx = (size_t)(order ? order[s] : s);
@@ -367,6 +375,7 @@ int tk_perceptron_epoch_f32(float *W, float *bias,
                             int n_samples, int out_dim, int in_dim,
                             float lr, const int32_t *order) {
     int mistakes = 0;
+    if (!tk__order_ok(order, n_samples)) return -1;
     for (int s = 0; s < n_samples; s++) {
         const size_t idx = (size_t)(order ? order[s] : s);
         const float *restrict x = X + idx * in_dim;

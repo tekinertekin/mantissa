@@ -79,7 +79,8 @@ TK_API void tk_linear_backward_batch_f32(const float *W, const float *X,
 
 /* Softmax + cross-entropy, fused and numerically stable (row-max
  * subtraction): logits n x classes, labels n int32 class ids. Writes
- * dlogits = (softmax - onehot)/n and returns the mean loss. */
+ * dlogits = (softmax - onehot)/n and returns the mean loss. A label outside
+ * [0, classes) returns NaN and leaves dlogits untouched. */
 TK_API float tk_softmax_xent_f32(const float *logits, const int32_t *labels,
                                  float *dlogits, int n, int classes);
 

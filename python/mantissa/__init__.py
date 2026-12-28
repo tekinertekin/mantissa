@@ -87,6 +87,16 @@ def _as_c_int32(seq, n: int, name: str = "order"):
     return (ctypes.c_int32 * n)(*(int(i) for i in seq))
 
 
+def _check_range(seq, stop: int, name: str) -> None:
+    """Raise if seq holds an index outside [0, stop). Called only after the C
+    side reported a failure (NaN or -1), so the normal path never pays for it."""
+    if seq is None or len(seq) == 0:
+        return
+    lo, hi = int(min(seq)), int(max(seq))
+    if lo < 0 or hi >= stop:
+        raise ValueError(f"{name}: values must be in [0, {stop}), got {lo}..{hi}")
+
+
 def _library_path() -> str:
     ext = {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
     here = Path(__file__).resolve().parent           # python/mantissa (or the installed package)
@@ -369,6 +379,8 @@ class Mantissa:
                 Wc, bc, Xc, tc, n_samples, out_dim, in_dim, act, lr,
                 oc, ctypes.byref(mc) if mistakes else None)
             m = mc.value if mistakes else None
+            if loss != loss:
+                _check_range(order, n_samples, "order")
         if W_wb:
             W_wb()
         if b_wb:
@@ -404,6 +416,8 @@ class Mantissa:
         oc = _as_c_int32(order, n_samples) if order is not None else None
         m = self._lib.tk_perceptron_epoch_f32(Wc, bc, Xc, tc,
                                               n_samples, out_dim, in_dim, lr, oc)
+        if m < 0:
+            _check_range(order, n_samples, "order")
         if W_wb:
             W_wb()
         if b_wb:
@@ -568,6 +582,8 @@ class Mantissa:
         yc = _as_c_int32(labels, n, "labels")
         dc, d_wb = _as_c_float(dlogits, n * classes, "dlogits")
         loss = self._lib.tk_softmax_xent_f32(lc, yc, dc, n, classes)
+        if loss != loss:
+            _check_range(labels, classes, "labels")
         if d_wb:
             d_wb()
         return float(loss)
@@ -809,6 +825,8 @@ class Session:
             self._fp(logits, n * classes, "logits"),
             self._ip(labels, n, "labels"),
             self._fp(dlogits, n * classes, "dlogits"), n, classes)
+        if loss != loss:
+            _check_range(labels, classes, "labels")
         return float(loss)
 
     def sgd_update(self, W, dW, n, lr):
@@ -897,9 +915,12 @@ class Trainer:
         """One mistake-driven epoch (see Mantissa.perceptron_epoch); returns
         the mistake count. `order` as in train_epoch."""
         oc = _as_c_int32(order, self.n_samples) if order is not None else None
-        return int(self._lib.tk_perceptron_epoch_f32(
+        m = int(self._lib.tk_perceptron_epoch_f32(
             self._Wp, self._bp, self._Xp, self._tp,
             self.n_samples, self.out_dim, self.in_dim, lr, oc))
+        if m < 0:
+            _check_range(order, self.n_samples, "order")
+        return m
 
     def train_epoch(self, act: int, lr: float, order=None, mistakes: bool = False):
         """One epoch of sequential SGD (see Mantissa.train_epoch); returns the
@@ -914,6 +935,8 @@ class Trainer:
             self._Wp, self._bp, self._Xp, self._tp,
             self.n_samples, self.out_dim, self.in_dim, act, lr,
             oc, ctypes.byref(mc) if mistakes else None)
+        if loss != loss:
+            _check_range(order, self.n_samples, "order")
         return (float(loss), mc.value) if mistakes else float(loss)
 
     def margins(self, out):

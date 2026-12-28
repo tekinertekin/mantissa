@@ -308,6 +308,31 @@ def test_session_length_check(tk):
            "session: cached int32 array with another n")
 
 
+def test_index_ranges(tk):
+    """Out-of-range labels and visit orders raise, and nothing is written."""
+    L, dL = np.zeros((2, 3), np.float32), np.full((2, 3), 7, np.float32)
+    msg = "labels: values must be in [0, 3), got 0..3"
+    bad = np.array([0, 3], np.int32)
+    expect(ValueError, msg, lambda: tk.softmax_xent(L, bad, dL, 2, 3), "label == classes")
+    expect(ValueError, msg, lambda: tk.session().softmax_xent(L, bad, dL, 2, 3),
+           "session: label == classes")
+    check(np.all(dL == 7), "dlogits untouched after a bad label")
+    L[0, 0] = np.nan
+    check(np.isnan(tk.softmax_xent(L, np.zeros(2, np.int32), dL, 2, 3)),
+          "nan logits with valid labels still return nan, not an error")
+    W, X, t = np.ones(2, np.float32), np.ones((3, 2), np.float32), np.ones(3, np.float32)
+    o = np.array([0, 1, 3], np.int32)
+    msg = "order: values must be in [0, 3), got 0..3"
+    tr = tk.trainer(W, X, t, 3, 1, 2)
+    for label, fn in (
+            ("train_epoch", lambda: tk.train_epoch(W, X, t, 3, 1, 2, IDENTITY, 0.1, order=o)),
+            ("perceptron_epoch", lambda: tk.perceptron_epoch(W, X, t, 3, 1, 2, 0.1, order=o)),
+            ("Trainer.train_epoch", lambda: tr.train_epoch(IDENTITY, 0.1, order=o)),
+            ("Trainer.perceptron_epoch", lambda: tr.perceptron_epoch(0.1, order=o))):
+        expect(ValueError, msg, fn, label)
+    check(np.all(W == 1), "weights untouched after a bad order")
+
+
 def test_session_gc(tk):
     """Weakref-memo contract: the Session must not keep dead arrays alive nor
     grow unboundedly across fresh-array-per-call patterns. Regression guard
@@ -492,6 +517,7 @@ def main():
     test_order_paths(tk)
     test_session(tk)
     test_session_length_check(tk)
+    test_index_ranges(tk)
     test_session_gc(tk)
     test_session_matches_unbound(tk)
     test_prepared(tk)
