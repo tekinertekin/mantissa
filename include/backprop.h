@@ -14,8 +14,15 @@
 /* --- fast PRNG (xorshift64) for dropout masks and stochastic rounding ------ */
 typedef struct { uint64_t s; } tk_rng;
 
+/* The seed goes through splitmix64's finalizer (Steele, Lea & Flood, 2014).
+ * xorshift64 is linear and slow to leave a sparse state: seeded raw, every seed
+ * below 1024 drew exactly 0.0 first, and nearby seeds gave correlated streams. */
 static inline tk_rng tk_rng_seed(uint64_t seed) {
-    tk_rng r; r.s = seed ? seed : 0x9E3779B97F4A7C15ull;   /* never zero */
+    uint64_t x = seed + 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    tk_rng r; r.s = x ? x : 0x9E3779B97F4A7C15ull;         /* never zero */
     return r;
 }
 static inline uint64_t tk_rng_u64(tk_rng *r) {

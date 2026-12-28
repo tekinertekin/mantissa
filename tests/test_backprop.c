@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include "ops.h"
 #include "loss.h"
@@ -427,6 +428,20 @@ static void test_backward_null_db(void) {
              "db=NULL leaves dW/dx bit-identical to the db!=NULL call");
 }
 
+static void test_rng_seeds(void) {
+    /* First draws over consecutive small seeds should look uniform. */
+    enum { N = 4096 };
+    double mean = 0; int zero = 0, lowq = 0;
+    for (int s = 0; s < N; s++) {
+        tk_rng r = tk_rng_seed((uint64_t)s);
+        const float u = tk_rng_f01(&r);
+        mean += u; zero += u == 0.0f; lowq += u < 0.25f;
+    }
+    mean /= N;
+    check_ok(zero <= 1 && fabs(mean - 0.5) < 0.02 && abs(lowq - N / 4) < 120,
+             "first draw over %d small seeds: mean %.3f, %d zeros", N, mean, zero);
+}
+
 static void test_bce_logits(void) {
     float z[6] = { 20.0f, -20.0f, 100.0f, -100.0f, 0.7f, -1.3f };
     const float t[6] = { 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f };
@@ -470,6 +485,7 @@ int main(void) {
     test_sgd_reduces_loss();
     test_empty_batch();
     test_bce();
+    test_rng_seeds();
     test_bce_logits();
     test_relu_keeps_nan();
     test_dropout();
