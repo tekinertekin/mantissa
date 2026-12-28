@@ -47,6 +47,9 @@ static void test_out_dim_contract(void) {
         {  5,  5, 1, 0,  1, "kernel == input -> 1" },
         {  7,  2, 2, 0,  3, "floor drops ragged edge" },
         {  5,  7, 1, 0,  0, "kernel larger than input -> 0" },
+        {  1,  2, 2, 0,  0, "too large by less than the stride -> 0" },
+        {  2,  3, 2, 0,  0, "same, pool 3 stride 2 on a 2-wide input -> 0" },
+        {  1,  4, 5, 1,  0, "same with pad -> 0" },
         {  3,  5, 1, 1,  1, "pad makes a too-big kernel just fit -> 1" },
         {  3,  7, 1, 1,  0, "pad still not enough -> 0" },
         {  0,  3, 1, 0,  0, "in <= 0 -> 0" },
@@ -65,6 +68,16 @@ static void test_out_dim_contract(void) {
     }
     check_ok(ok, "tk_conv2d_out_dim contract table (%zu cases)",
              sizeof t / sizeof *t);
+}
+
+/* A pool window larger than the input must produce nothing: it used to read
+ * past the plane and hand backward an argmax that wrote past it. */
+static void test_maxpool_window_too_large(void) {
+    float X[1] = { 3.0f }, Y[1] = { -7.0f };
+    int32_t am[1] = { -7 };
+    tk_maxpool2d_f32(X, Y, am, 1, 1, 1, 1, 2, 2);
+    check_ok(Y[0] == -7.0f && am[0] == -7,
+             "maxpool 2x2/2 on a 1x1 plane writes nothing");
 }
 
 /* ---- 1x1 conv over a 1x1 image == batched dense layer --------------------
@@ -300,6 +313,7 @@ int main(void) {
     test_softmax_edges();
     test_linear_batch_degenerate();
     test_maxpool_whole_input();
+    test_maxpool_window_too_large();
     test_thread_determinism();
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;

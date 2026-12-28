@@ -12,7 +12,7 @@
  * is a roadmap item. Layout is NCHW, row-major, batch outermost; all buffers
  * are caller-allocated. */
 
-/* Output spatial size: (in + 2*pad - k) / stride + 1, clamped to >= 0.
+/* Output spatial size: (in + 2*pad - k) / stride + 1, or 0 if k does not fit.
  * Returns 0 on non-positive in/k/stride or negative pad. */
 TK_API int tk_conv2d_out_dim(int in, int k, int stride, int pad);
 

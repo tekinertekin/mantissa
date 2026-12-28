@@ -22,8 +22,10 @@
 
 int tk_conv2d_out_dim(int in, int k, int stride, int pad) {
     if (in <= 0 || k <= 0 || stride <= 0 || pad < 0) return 0;
-    const int out = (in + 2 * pad - k) / stride + 1;
-    return out > 0 ? out : 0;
+    /* Test the fit before dividing: C truncates toward zero, so a window up to
+     * stride-1 larger than the input would otherwise report one output. */
+    const int span = in + 2 * pad - k;
+    return span < 0 ? 0 : span / stride + 1;
 }
 
 /* Unroll one sample into patch rows: cols is (oh*ow) x (in_c*kh*kw),

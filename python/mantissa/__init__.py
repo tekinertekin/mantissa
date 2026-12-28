@@ -416,24 +416,18 @@ class Mantissa:
     # hasattr(tk, "conv2d_forward") (needs mantissa-core >= 0.2.1).
 
     def conv2d_out_dim(self, in_dim: int, k: int, stride: int, pad: int) -> int:
-        """Conv/pool output spatial size: (in + 2*pad - k)//stride + 1,
-        clamped to >= 0 (0 on degenerate arguments).
+        """Conv/pool output spatial size: (in + 2*pad - k)//stride + 1, or 0
+        when the window does not fit or an argument is degenerate.
 
-        Computed in Python, mirroring tk_conv2d_out_dim BIT-EXACTLY — including
-        C's truncate-toward-zero division, which for the degenerate band
-        -stride < in+2p-k < 0 yields 1, not 0 (Python floor-div would differ;
-        a 152-case grid cross-check against the C export caught exactly that).
-        The kernel computes oh/ow with the same C function internally, so the
-        binding MUST agree or buffer sizes go wrong. The C export stays the
-        ABI source of truth (tests/test_edges.c pins its table); the FFI
-        round-trip for this pure integer formula measured 50% of ALL crossings
-        in a downstream CNN fit (2 per conv/pool call)."""
+        Computed in Python, mirroring tk_conv2d_out_dim exactly: the kernel
+        derives oh/ow from the C function internally, so the two MUST agree or
+        buffer sizes go wrong (tests/test_edges.c and python/test_binding.py
+        pin both). The FFI round-trip for this pure integer formula measured
+        50% of ALL crossings in a downstream CNN fit (2 per conv/pool call)."""
         if in_dim <= 0 or k <= 0 or stride <= 0 or pad < 0:
             return 0
         span = in_dim + 2 * pad - k
-        q = span // stride if span >= 0 else -((-span) // stride)  # C trunc div
-        out = q + 1
-        return out if out > 0 else 0
+        return span // stride + 1 if span >= 0 else 0
 
     def conv2d_forward(self, X, K, bias, Z, Y, n: int, in_c: int, in_h: int,
                        in_w: int, out_c: int, kh: int, kw: int,

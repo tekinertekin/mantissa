@@ -404,6 +404,11 @@ def test_cnn_edges(tk):
           and tk.conv2d_out_dim(0, 1, 1, 0) == 0
           and tk.conv2d_out_dim(28, 5, 1, 2) == 28,
           "conv2d_out_dim: degenerate arguments clamp to 0, normal case exact")
+    cdim = tk._lib.tk_conv2d_out_dim
+    bad = [(i, k, s, p) for i in range(0, 9) for k in range(0, 9)
+           for s in range(0, 6) for p in range(-1, 3)
+           if tk.conv2d_out_dim(i, k, s, p) != cdim(i, k, s, p)]
+    check(not bad, f"conv2d_out_dim: Python and C agree on a 1944-case grid {bad[:2]}")
 
     # Z=None with a non-identity activation: the docstring says "(identity
     # only)" but the C side null-checks Z everywhere, so Y is still exact.
