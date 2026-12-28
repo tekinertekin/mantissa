@@ -6,6 +6,72 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 
 ---
 
+## v0.2.12 — unreleased
+
+Bug fixes, some of them old, and a round of speed work on the small and mid-sized
+shapes that the downstream packages actually train.
+
+**Results that change**
+
+- **tekin8 can store 256..448.** The encoder saturated from 248 up, so seven
+  patterns could be read but never written. Ordinary weights are nowhere near
+  that, but block scaling moves every block's peak there: the block-scaled
+  forward's relative error on a 256×256 layer goes from 0.70 to 0.041.
+- **Seeds are mixed (splitmix64).** `tk_rng_seed(1)` to `tk_rng_seed(1023)` all
+  drew exactly 0.0 first. Seeded dropout masks and stochastic-rounding runs give
+  different numbers from v0.2.11.
+- **nan is no longer hidden.** `relu(nan)` was 0, max pooling skipped nan, and a
+  nan in a block-scaled weight read back as an ordinary number. All three now
+  propagate, so a diverged run shows up in the loss.
+- **`Trainer.margins()` is pure float32.** It went through the storage dtype and
+  could flip samples near the decision boundary.
+- **A pooling or convolution window larger than its input produces nothing.** It
+  used to report one output and read out of bounds.
+
+**Errors instead of silent damage**
+
+- `Session` checks the length on every call, not only when it first sees an array.
+- Labels outside `[0, classes)` and visit orders outside `[0, n_samples)` raise
+  `ValueError` in Python (NaN or -1 in C) before anything is written.
+- The thread pool survives `fork()` and a failed `pthread_create`; both used to
+  hang the next threaded call.
+- The Windows DLL now contains `conv.c`. It had none of the CNN functions.
+
+**New**
+
+- `tk_bce_logits`: sigmoid and binary cross-entropy in one step, with a usable
+  gradient at any logit.
+- `tk_maxpool2d_f32` takes `argmax = NULL` for inference.
+- `make EXTRA=...` passes flags to any target; `make testpool`.
+
+**Speed** (M4, time relative to v0.2.11; paired medians)
+
+| | 1 thread | 10 threads |
+|---|:-:|:-:|
+| dense forward, batch 32, 64×784 | 1.01 | **0.34** |
+| dense forward, batch 32, 10×64 | **0.64** | **0.65** |
+| dense backward, batch 32, 300×28 | **0.75** | **0.47** |
+| conv forward, LeNet C1 | **0.38** | **0.46** |
+| conv backward, LeNet C1 | **0.58** | **0.80** |
+| conv backward, LeNet C3 | **0.85** | 1.09 |
+| max pooling 2×2/2, VGG block | **0.31** | **0.09** |
+| max pooling 3×3/2 | 1.02–1.17 | **0.36** |
+| bf16 forward, 10×784 | **0.52** | **0.52** |
+| bf16 batch forward, 64 × 300×300 | 1.00 | **~0.35** |
+| block-scaled tekin8 forward, 2048×2048 | 1.00 | **0.31** |
+| plain SGD, 1M parameters | 1.00 | **0.42** |
+
+Where it comes from: jobs that do not need the whole pool wake four threads,
+small convolutions use the batch GEMM, leftover rows go through the 4-row kernel,
+and the dense backward takes four samples per pass. Rows marked above 1.00 are
+real: C3 backward on ten threads got slower, and the nan check costs non-2×2
+pooling a little on one thread.
+
+**Memory.** The backward pass of a 384→256 3×3 convolution needs 8 MiB of scratch
+on ten threads instead of 39.
+
+---
+
 ## v0.2.11 — 2026-08-21  (tag `v0.2.11`)
 
 A vector read for tekin32, which was the one storage format that never got one,
