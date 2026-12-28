@@ -273,6 +273,16 @@ static void gemv_range(const tk_scalar_t *restrict W, const tk_scalar_t *restric
             y[o + k] = tk_act_scalar(z, act);
         }
     }
+    if (o < o1 && o1 >= 4) {      /* 1..3 left: redo the last four, store the new */
+        float s[4];
+        const int st = o1 - 4;
+        tk__dot4(W + (size_t)st * in_dim, in_dim, x, s);
+        for (; o < o1; o++) {
+            float z = s[o - st] + (bias ? TK_TO_FLOAT(bias[o]) : 0.0f);
+            y[o] = tk_act_scalar(z, act);
+        }
+        return;
+    }
     for (; o < o1; o++) {
         float z = tk_dot(W + (size_t)o * in_dim, x, in_dim);
         if (bias) z += TK_TO_FLOAT(bias[o]);
@@ -327,6 +337,19 @@ static void gemm_range(const tk_scalar_t *restrict W, const tk_scalar_t *restric
                 ys[k] = tk_act_scalar(z, act);
             }
         }
+    }
+    if (o < o1 && o1 >= 4) {      /* 1..3 left, as in gemv_range */
+        const int st = o1 - 4;
+        for (int s = 0; s < n_samples; s++) {
+            float r[4];
+            tk__dot4(W + (size_t)st * in_dim, in_dim, X + (size_t)s * in_dim, r);
+            float *ys = Y + (size_t)s * out_dim;
+            for (int k = o; k < o1; k++) {
+                float z = r[k - st] + (bias ? TK_TO_FLOAT(bias[k]) : 0.0f);
+                ys[k] = tk_act_scalar(z, act);
+            }
+        }
+        return;
     }
     for (; o < o1; o++) {
         for (int s = 0; s < n_samples; s++) {
