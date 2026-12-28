@@ -754,6 +754,11 @@ static void convb_dz_worker(void *pv, int s0, int s1, int worker) {
 #define TK_CONV_JC 256
 #endif
 
+/* Taps per thread from which dK is split by taps instead of by columns. */
+#ifndef TK_CONV_TAP_SPLIT
+#define TK_CONV_TAP_SPLIT 96
+#endif
+
 /* Pack dZ columns [j0, j0+jc) as the dK GEMM's A: Ap[mpanel][k][MR], where
  * k walks the chunk's columns and lanes are MR consecutive out_c rows
  * (zero-padded). Consecutive k = consecutive patches of one sample, so the
@@ -845,47 +850,64 @@ static void convb_pack_colsT(const float *restrict X, float *restrict Bp,
 
 typedef struct {
     const float *X, *dZ;
-    float *dKp;                  /* one zeroed out_c*kdim slice per worker */
+    float *dK, *part;            /* worker 0 adds into dK, worker w > 0 into
+                                  * slice w-1 of part (columns split only) */
     float *Ap, *Bp;              /* per-worker pack scratch */
     tk_conv_geom g;
-    int jc;                      /* columns per chunk, <= TK_CONV_JC */
+    int jc, nchunks;             /* columns per chunk, <= TK_CONV_JC */
+    int mpad;                    /* out_c rounded up to MR */
 } tk_convb_dk_ctx;
 
-/* dK chunks [c0, c1): each chunk is a full (out_c x kdim) GEMM update over
- * up to TK_CONV_JC columns, accumulated into this worker's dK partial. */
-static void convb_dk_worker(void *pv, int c0, int c1, int worker) {
-    const tk_convb_dk_ctx *c = (const tk_convb_dk_ctx *)pv;
+/* Accumulate chunk `ch`'s share of dK for taps [k0, k1), k0 on the NR grid. */
+static void convb_dk_chunk(const tk_convb_dk_ctx *c, int ch, int k0, int k1,
+                           float *restrict Ap, float *restrict Bp,
+                           float *restrict dKp) {
     const tk_conv_geom *g = &c->g;
     const int MR = TK_CONV_MR, NR = TK_CONV_NR;
-    const int mpad = (g->out_c + MR - 1) / MR * MR;
-    float *Ap = c->Ap + (size_t)worker * mpad * TK_CONV_JC;
-    float *Bp = c->Bp + (size_t)worker * TK_CONV_PB * NR * TK_CONV_JC;
-    float *dKp = c->dKp + (size_t)worker * g->out_c * g->kdim;
-    for (int ch = c0; ch < c1; ch++) {
-        const long j0 = (long)ch * c->jc;
-        const int jc = (g->ncols - j0 < c->jc) ? (int)(g->ncols - j0) : c->jc;
-        convb_pack_dzT(c->dZ, Ap, g, j0, jc);
-        for (int kb = 0; kb < g->kdim; kb += NR * TK_CONV_PB) {
-            const int nt = (g->kdim - kb < NR * TK_CONV_PB) ? g->kdim - kb
-                                                            : NR * TK_CONV_PB;
-            convb_pack_colsT(c->X, Bp, g, j0, jc, kb, nt);
-            for (int kd0 = 0; kd0 < nt; kd0 += NR) {
-                const int nf = (nt - kd0 < NR) ? nt - kd0 : NR;
-                const float *restrict Bmp = Bp + (size_t)(kd0 / NR) * jc * NR;
-                for (int oc0 = 0; oc0 < g->out_c; oc0 += MR) {
-                    const int m = (g->out_c - oc0 < MR) ? g->out_c - oc0 : MR;
-                    float Ct[TK_CONV_MR * TK_CONV_NR];
-                    convg_kern(jc, Ap + (size_t)(oc0 / MR) * jc * MR, Bmp, Ct);
-                    for (int i = 0; i < m; i++) {
-                        float *restrict dkr =
-                            dKp + (size_t)(oc0 + i) * g->kdim + kb + kd0;
-                        const float *restrict src = Ct + (size_t)i * NR;
-                        for (int t = 0; t < nf; t++) dkr[t] += src[t];
-                    }
+    const long j0 = (long)ch * c->jc;
+    const int jc = (g->ncols - j0 < c->jc) ? (int)(g->ncols - j0) : c->jc;
+    convb_pack_dzT(c->dZ, Ap, g, j0, jc);
+    for (int kb = k0; kb < k1; kb += NR * TK_CONV_PB) {
+        const int nt = (k1 - kb < NR * TK_CONV_PB) ? k1 - kb : NR * TK_CONV_PB;
+        convb_pack_colsT(c->X, Bp, g, j0, jc, kb, nt);
+        for (int kd0 = 0; kd0 < nt; kd0 += NR) {
+            const int nf = (nt - kd0 < NR) ? nt - kd0 : NR;
+            const float *restrict Bmp = Bp + (size_t)(kd0 / NR) * jc * NR;
+            for (int oc0 = 0; oc0 < g->out_c; oc0 += MR) {
+                const int m = (g->out_c - oc0 < MR) ? g->out_c - oc0 : MR;
+                float Ct[TK_CONV_MR * TK_CONV_NR];
+                convg_kern(jc, Ap + (size_t)(oc0 / MR) * jc * MR, Bmp, Ct);
+                for (int i = 0; i < m; i++) {
+                    float *restrict dkr =
+                        dKp + (size_t)(oc0 + i) * g->kdim + kb + kd0;
+                    const float *restrict src = Ct + (size_t)i * NR;
+                    for (int t = 0; t < nf; t++) dkr[t] += src[t];
                 }
             }
         }
     }
+}
+
+/* Split by columns: chunks [c0, c1) into this worker's own dK partial. */
+static void convb_dk_worker(void *pv, int c0, int c1, int worker) {
+    const tk_convb_dk_ctx *c = (const tk_convb_dk_ctx *)pv;
+    float *Ap = c->Ap + (size_t)worker * c->mpad * TK_CONV_JC;
+    float *Bp = c->Bp + (size_t)worker * TK_CONV_PB * TK_CONV_NR * TK_CONV_JC;
+    float *dKp = worker == 0 ? c->dK
+               : c->part + (size_t)(worker - 1) * c->g.out_c * c->g.kdim;
+    for (int ch = c0; ch < c1; ch++)
+        convb_dk_chunk(c, ch, 0, c->g.kdim, Ap, Bp, dKp);
+}
+
+/* Split by taps: every chunk, but only dK columns [k0, k1), written in place.
+ * Each worker packs dZ for itself, a T/kdim share of the pass, and in return
+ * there is no per-worker dK to allocate and sum. */
+static void convb_dk_tap_worker(void *pv, int k0, int k1, int worker) {
+    const tk_convb_dk_ctx *c = (const tk_convb_dk_ctx *)pv;
+    float *Ap = c->Ap + (size_t)worker * c->mpad * TK_CONV_JC;
+    float *Bp = c->Bp + (size_t)worker * TK_CONV_PB * TK_CONV_NR * TK_CONV_JC;
+    for (int ch = 0; ch < c->nchunks; ch++)
+        convb_dk_chunk(c, ch, k0, k1, Ap, Bp, c->dK);
 }
 
 /* Pack K^T as the dX GEMM's A: Kt[mpanel][k=oc][MR], lanes MR consecutive
@@ -996,8 +1018,12 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
     const size_t ksz = (size_t)g->out_c * g->kdim;
 
     float *dZ  = malloc((size_t)g->n * g->out_sz * sizeof(float));
-    float *dKp = calloc((size_t)T * ksz + (db ? (size_t)T * g->out_c : 0),
-                        sizeof(float));
+    /* dK in place where possible; otherwise worker 0 uses dK itself and the
+     * rest get private copies. */
+    const int by_taps = T > 1 && g->kdim >= TK_CONV_TAP_SPLIT * T;
+    const size_t copies = by_taps ? 0 : (size_t)(T - 1);
+    float *part = calloc(copies * ksz + (db ? (size_t)T * g->out_c : 0) + 1,
+                         sizeof(float));
     /* dzT pack (mpad x JC per worker) + one colsT pack burst
      * (PB*NR x JC per worker), one allocation. */
     float *Ap  = malloc((size_t)T * (mpad + TK_CONV_PB * NR) * TK_CONV_JC
@@ -1007,11 +1033,11 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
         Kt = malloc((size_t)ktpanels * MR * g->out_c * sizeof(float));
         B3 = malloc((size_t)T * g->out_c * NR * sizeof(float));
     }
-    if (!dZ || !dKp || !Ap || (dX && (!Kt || !B3))) {
-        free(dZ); free(dKp); free(Ap); free(Kt); free(B3);
+    if (!dZ || !part || !Ap || (dX && (!Kt || !B3))) {
+        free(dZ); free(part); free(Ap); free(Kt); free(B3);
         return 0;
     }
-    float *dbp = db ? dKp + (size_t)T * ksz : NULL;
+    float *dbp = db ? part + copies * ksz : NULL;
 
     /* pass 1: dZ = dY * act'(Z), db partials (samples split, no races) */
     tk_convb_dz_ctx cz = { Z, dY, dZ, dbp, *g, act };
@@ -1020,20 +1046,21 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
 
     /* pass 2: dK over column chunks, per-worker partials + reduction */
     int nchunks = (int)((g->ncols + TK_CONV_JC - 1) / TK_CONV_JC), jc = TK_CONV_JC;
-    if (T > 1 && nchunks < 8 * T) {          /* few chunks: same number for everyone */
+    if (T > 1 && !by_taps && nchunks < 8 * T) {          /* few chunks: same number for everyone */
         nchunks = (nchunks + T - 1) / T * T;
         jc = (int)((g->ncols + nchunks - 1) / nchunks);
         nchunks = (int)((g->ncols + jc - 1) / jc);
     }
-    tk_convb_dk_ctx ck = { X, dZ, dKp, Ap,
-                           Ap + (size_t)T * mpad * TK_CONV_JC, *g, jc };
-    if (T > 1) tk_parallel_for_n(nchunks, 1, T, convb_dk_worker, &ck);
-    else       convb_dk_worker(&ck, 0, nchunks, 0);
+    tk_convb_dk_ctx ck = { X, dZ, dK, part, Ap,
+                           Ap + (size_t)T * mpad * TK_CONV_JC, *g, jc, nchunks, mpad };
+    memset(dK, 0, ksz * sizeof(float));
+    if (by_taps)    tk_parallel_for_n(g->kdim, NR, T, convb_dk_tap_worker, &ck);
+    else if (T > 1) tk_parallel_for_n(nchunks, 1, T, convb_dk_worker, &ck);
+    else            convb_dk_worker(&ck, 0, nchunks, 0);
 
-    memcpy(dK, dKp, ksz * sizeof(float));
-    for (int t = 1; t < T; t++) {
-        const float *pt = dKp + (size_t)t * ksz;
-        for (size_t i = 0; i < ksz; i++) dK[i] += pt[i];
+    for (size_t t = 0; t < copies; t++) {
+        const float *pt = part + t * ksz;
+        for (size_t k = 0; k < ksz; k++) dK[k] += pt[k];
     }
     if (db) {
         memcpy(db, dbp, (size_t)g->out_c * sizeof(float));
@@ -1050,7 +1077,7 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
         if (T > 1) tk_parallel_for_n(g->n, 1, T, convb_dx_worker, &cx);
         else       convb_dx_worker(&cx, 0, g->n, 0);
     }
-    free(dZ); free(dKp); free(Ap); free(Kt); free(B3);
+    free(dZ); free(part); free(Ap); free(Kt); free(B3);
     return 1;
 }
 

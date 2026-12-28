@@ -329,6 +329,14 @@ BLIS-style (Van Zee & van de Geijn, 2015):
   C3 backward on ten threads is the one bench shape that got slower. Not
   measured on x86.
 
+- **Wide layers split dK by taps.** Splitting columns needs a private dK per
+  worker and a sum at the end. That is nothing for a 64-channel layer and
+  34 MiB for 384→256@3x3 on ten threads. From 96 taps per thread, workers take
+  tap ranges instead and write dK in place; each packs dZ for itself, a T/kdim
+  share of the pass. At 384→256 the scratch of one backward call falls from 39
+  to 8 MiB and the time by 14%. Below that width columns are faster (up to 18%
+  at 144 taps), so both stay.
+
 Measured (M4, VGG 64x32x32 → 64@3x3 batch 16, interleaved medians): forward
 24.5 → 17.9 ms single-thread (49 → 67 GFLOP/s), 8.2 → 3.8 ms at 10 threads
 (148 → 320 GFLOP/s) — with the portable C micro-kernel alone, before the

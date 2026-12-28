@@ -656,6 +656,31 @@ static void test_sgd_threaded(void) {
     free(W); free(dW); free(R);
 }
 
+/* 128 input channels give 1152 taps, enough for dK to be split by taps on up to
+ * twelve threads. The per-sample reference is a plain triple loop. */
+static void test_conv_wide_dk(void) {
+    enum { N = 3, IC = 128, OC = 7, H = 6, K = 3, KD = IC * K * K, P = 4 * 4 };
+    const size_t xsz = N * IC * H * H, ysz = N * OC * P;
+    float *X = malloc(xsz * 4), *dY = malloc(ysz * 4), *Z = calloc(ysz, 4);
+    float *W = malloc(OC * KD * 4), *dK = malloc(OC * KD * 4), db[OC], worst = 0.0f;
+    tk_rng rng = tk_rng_seed(83);
+    fill_rand(X, xsz, &rng, 1.0f); fill_rand(dY, ysz, &rng, 1.0f); fill_rand(W, OC * KD, &rng, 1.0f);
+    tk_conv2d_backward_f32(X, W, Z, dY, dK, db, NULL, N, IC, H, H, OC, K, K, 1, 0,
+                           TK_ACT_IDENTITY);
+    for (int o = 0; o < OC; o++)
+        for (int t = 0; t < KD; t++) {
+            double ref = 0;
+            for (int s = 0; s < N; s++)
+                for (int p = 0; p < P; p++)
+                    ref += (double)dY[(s * OC + o) * P + p]
+                         * X[((s * IC + t / 9) * H + p / 4 + t % 9 / 3) * H + p % 4 + t % 3];
+            const float e = fabsf((float)ref - dK[o * KD + t]);
+            if (e > worst) worst = e;
+        }
+    check_ok(worst < 1e-5f, "conv backward, 1152 taps: dK max error %.1e", worst);
+    free(X); free(dY); free(Z); free(W); free(dK);
+}
+
 int main(void) {
     printf("Conv/pool/dense-batch gradient check (float32, central differences):\n");
 
@@ -695,6 +720,7 @@ int main(void) {
     test_dense_leftover_rows();
     test_maxpool_reference();
     test_sgd_threaded();
+    test_conv_wide_dk();
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }
