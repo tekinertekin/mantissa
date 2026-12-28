@@ -125,6 +125,62 @@ out:
     free(dY); free(dK); free(db); free(dX);
 }
 
+/* Median seconds per call over SAMPLES samples of `reps` calls. */
+#define TIMED(out, reps, call) do {                                        \
+        double samp_[SAMPLES];                                             \
+        call;                                                /* warm up */ \
+        for (int s_ = 0; s_ < SAMPLES; s_++) {                             \
+            const double t0_ = now_s();                                    \
+            for (int r_ = 0; r_ < (reps); r_++) { call; }                  \
+            samp_[s_] = (now_s() - t0_) / (reps);                          \
+        }                                                                  \
+        (out) = median_of(samp_, SAMPLES);                                 \
+    } while (0)
+
+/* The batched float32 dense layer: conv nets' head and all of mantissa-mlp. */
+static void bench_dense(const char *name, int n, int out, int in, int reps) {
+    const size_t xsz = (size_t)n * in, ysz = (size_t)n * out, wsz = (size_t)out * in;
+    float *W = malloc(wsz * 4), *dW = malloc(wsz * 4), *b = malloc((size_t)out * 4);
+    float *X = malloc(xsz * 4), *dX = malloc(xsz * 4), *db = malloc((size_t)out * 4);
+    float *Z = malloc(ysz * 4), *Y = malloc(ysz * 4), *dY = malloc(ysz * 4);
+    if (!W || !dW || !b || !X || !dX || !db || !Z || !Y || !dY) {
+        printf("%s: alloc failed\n", name); goto out;
+    }
+    tk_rng rng = tk_rng_seed(53);
+    for (size_t i = 0; i < wsz; i++) W[i] = (tk_rng_f01(&rng) - 0.5f) * 0.1f;
+    for (size_t i = 0; i < xsz; i++) X[i] = tk_rng_f01(&rng) - 0.5f;
+    for (size_t i = 0; i < ysz; i++) dY[i] = (tk_rng_f01(&rng) - 0.5f) * 0.1f;
+    for (int i = 0; i < out; i++) b[i] = 0.01f;
+    const double macs = (double)n * out * in;
+    double f, g;
+    TIMED(f, reps, tk_linear_forward_batch_f32(W, X, b, Z, Y, n, out, in, TK_ACT_RELU));
+    TIMED(g, reps, tk_linear_backward_batch_f32(W, X, Z, dY, dW, db, dX, n, out, in, TK_ACT_RELU));
+    g_sink += Y[0] + dW[0];
+    printf("| %-26s | %3d | %8.4f | %7.2f | %8.4f | %7.2f |\n",
+           name, n, f * 1e3, 2.0 * macs / f / 1e9, g * 1e3, 4.0 * macs / g / 1e9);
+out:
+    free(W); free(dW); free(b); free(X); free(dX); free(db); free(Z); free(Y); free(dY);
+}
+
+/* Max pooling; the rate column is input elements per second. */
+static void bench_pool(const char *name, int n, int c, int h, int pool, int stride, int reps) {
+    const int oh = tk_conv2d_out_dim(h, pool, stride, 0);
+    const size_t xsz = (size_t)n * c * h * h, ysz = (size_t)n * c * oh * oh;
+    float *X = malloc(xsz * 4), *dX = malloc(xsz * 4), *Y = malloc(ysz * 4);
+    int32_t *am = malloc(ysz * 4);
+    if (!X || !dX || !Y || !am) { printf("%s: alloc failed\n", name); goto out; }
+    tk_rng rng = tk_rng_seed(59);
+    for (size_t i = 0; i < xsz; i++) X[i] = tk_rng_f01(&rng) - 0.5f;
+    double f, g;
+    TIMED(f, reps, tk_maxpool2d_f32(X, Y, am, n, c, h, h, pool, stride));
+    TIMED(g, reps, tk_maxpool2d_backward_f32(Y, am, dX, n, c, h, h, pool, stride));
+    g_sink += Y[0] + dX[0];
+    printf("| %-26s | %3d | %8.4f | %7.2f | %8.4f | %7.2f |\n",
+           name, n, f * 1e3, xsz / f / 1e9, g * 1e3, xsz / g / 1e9);
+out:
+    free(X); free(dX); free(Y); free(am);
+}
+
 int main(int argc, char **argv) {
     int reps = (argc > 1) ? atoi(argv[1]) : 50;
     if (reps <= 0) reps = 50;
@@ -146,6 +202,20 @@ int main(int argc, char **argv) {
     printf("|----------------------------|-----|----------|---------|----------|---------|\n");
     for (size_t i = 0; i < sizeof shapes / sizeof *shapes; i++)
         bench_shape(&shapes[i], reps);
+
+    printf("\n| %-26s | bat | fwd ms   | GFLOP/s | bwd ms   | GFLOP/s |\n", "dense");
+    printf("|----------------------------|-----|----------|---------|----------|---------|\n");
+    bench_dense("MLP hidden 784->64",     32,   64,  784, reps * 20);
+    bench_dense("HIGGS MLP 28->300",      32,  300,   28, reps * 20);
+    bench_dense("LeNet head 400->120",    32,  120,  400, reps * 20);
+    bench_dense("autoencoder 784->256",   64,  256,  784, reps * 4);
+    bench_dense("VGG head 4096->256",     32,  256, 4096, reps);
+
+    printf("\n| %-26s | bat | fwd ms   | Gelem/s | bwd ms   | Gelem/s |\n", "max pooling");
+    printf("|----------------------------|-----|----------|---------|----------|---------|\n");
+    bench_pool("LeNet 6x24x24 2x2/2",     32,  6, 24, 2, 2, reps * 20);
+    bench_pool("VGG 64x32x32 2x2/2",      16, 64, 32, 2, 2, reps);
+    bench_pool("AlexNet 64x15x15 3x3/2",  32, 64, 15, 3, 2, reps);
     printf("\npeak RSS for the whole run: %.2f MB\n", peak_rss_mb());
     return 0;
 }
