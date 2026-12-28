@@ -282,8 +282,7 @@ the sample's 2.3 MB im2col scratch once per 4-row filter block (16x for a
 64-filter layer) — measured 49 GFLOP/s single-thread on the VGG 64-channel
 block, ~28% of what the M4's FP units can do.
 
-Above a work threshold (`TK_CONV_GEMM_MIN_MACS`, 2^24 MACs) the whole batch
-is now treated as **one GEMM**, C (out_c x n·oh·ow) = K · im2col, blocked
+The whole batch is now treated as **one GEMM**, C (out_c x n·oh·ow) = K · im2col, blocked
 BLIS-style (Van Zee & van de Geijn, 2015):
 
 - **A (= K) is packed once per call** into MR-row micro-panels, k-major.
@@ -307,11 +306,28 @@ BLIS-style (Van Zee & van de Geijn, 2015):
   the same k-order by the same kernel regardless of the split, so the conv
   forward is **bit-identical across thread counts** (stronger than the dense
   path's ULP envelope).
-- Small shapes (both LeNet layers, at 2.8M/7.7M MACs) stay on the per-sample
-  path: its scratch is smaller and the GEMM's pack/tile overhead only
-  amortizes on real work. The threshold was placed by measuring both paths at
-  the bench shapes — LeNet rows are flat or slower under the GEMM machinery,
-  VGG rows (28M+ MACs) are 1.3–2.2x faster.
+- **Only outputs under 16 patches stay on the per-sample path** (a 1x1 output
+  fills one of the sixteen lanes of a tile and ran 1.6-2.3x slower). There used
+  to be a 2^24-MAC threshold here, placed when the micro-kernel was still
+  portable C; the NEON kernel landed right after and the threshold was not
+  revisited. Measured over 18 further shapes down to 2K MACs, the GEMM is faster
+  single-threaded on all of them but the 1x1 one.
+- **Threads get columns, not 256-column panels.** A batch of eight 7x7 outputs is
+  392 columns, two panels, so two of ten threads worked. Forward hands out bursts
+  of `TK_CONV_PB` micro-panels; backward shrinks its chunk so every thread gets
+  the same number.
+
+  | paired medians, µs | T=1 before | T=1 now | T=10 before | T=10 now |
+  |---|--:|--:|--:|--:|
+  | LeNet C1 forward | 363 | **159** | 129 | **64** |
+  | LeNet C1 backward | 1256 | **697** | 317 | **250** |
+  | LeNet C3 forward | 431 | **320** | 149 | **121** |
+  | LeNet C3 backward | 1045 | **906** | **285** | 325 |
+  | 8→16@3x3 14x14 forward | 465 | **339** | 157 | **122** |
+  | 32→32@3x3 14x14, batch 1, forward | 81 | **63** | 81 | **36** |
+
+  C3 backward on ten threads is the one bench shape that got slower. Not
+  measured on x86.
 
 Measured (M4, VGG 64x32x32 → 64@3x3 batch 16, interleaved medians): forward
 24.5 → 17.9 ms single-thread (49 → 67 GFLOP/s), 8.2 → 3.8 ms at 10 threads

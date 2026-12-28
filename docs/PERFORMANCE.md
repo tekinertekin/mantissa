@@ -177,7 +177,7 @@ border patches take the bounds-checked slow path. ~**11–15%** faster forward o
 the LeNet conv shapes, bit-identical output.
 
 **The batch is a single GEMM, blocked BLIS-style** (Van Zee & van de Geijn 2015).
-Above a work threshold, `C (out_c × n·oh·ow) = K · im2col` is packed into
+`C (out_c × n·oh·ow) = K · im2col` is packed into
 register micro-panels: `K` packed once per call; the im2col columns packed
 panel-by-panel (256 columns at a time, spanning samples) so the **full-batch
 im2col matrix is never materialized** — a worker's working set is one small panel

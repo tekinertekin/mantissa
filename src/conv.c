@@ -263,28 +263,20 @@ enum { TK_CONV_MR = 6, TK_CONV_NR = 16 };
 enum { TK_CONV_MR = 4, TK_CONV_NR = 4 };
 #endif
 
-/* Columns per B panel: the threading granularity, and the span an A sweep is
- * amortized over. Swept 128/256/512 on M4 (see DESIGN.md); flat within noise,
- * 256 kept. */
-#ifndef TK_CONV_NC
-#define TK_CONV_NC 256
-#endif
-
 /* B micro-panels packed per burst. The kernel consumes a micro-panel
- * completely before the next is needed, so this -- not NC -- is what the
- * packed-B scratch has to hold: PB*NR*kdim floats per worker instead of
- * NC*kdim. PB=NC/NR reproduces whole-panel packing. PB>1 keeps the X read one
+ * completely before the next is needed, so this -- not a whole panel --
+ * is what the packed-B scratch has to hold: PB*NR*kdim floats per worker. It is
+ * also the unit columns are handed to threads in. PB>1 keeps the X read one
  * long stream, which short-kdim shapes (the 3-channel VGG stem, kdim=27) are
  * bound by. */
 #ifndef TK_CONV_PB
 #define TK_CONV_PB 4
 #endif
 
-/* MACs below this run the per-sample path: its scratch is smaller and the
- * GEMM's pack/tile overhead only amortizes on real work. Swept on M4: the
- * LeNet rows (2.8M/7.7M MACs) are faster on the per-sample path, the VGG
- * rows (28M+) on the GEMM path; 2^24 splits them with margin. */
-#define TK_CONV_GEMM_MIN_MACS ((size_t)1 << 24)
+/* Outputs with fewer patches than this per sample take the per-sample path: a
+ * tile is TK_CONV_NR patches wide, so a 1x1 output would fill one in sixteen
+ * lanes of packed data. Everything larger is faster as a batch GEMM. */
+#define TK_CONV_GEMM_MIN_PATCH 16
 
 typedef struct {
     int n, in_c, in_h, in_w, out_c, kh, kw, stride, pad, oh, ow;
@@ -651,34 +643,26 @@ typedef struct {
     tk_activation_t act;
 } tk_convg_fwd_ctx;
 
-/* Column panels [p0, p1): per NR-column micro-panel, pack it and sweep all
- * filter micro-panels against it (the B micro-panel stays L1-hot). */
-static void convg_fwd_worker(void *pv, int p0, int p1, int worker) {
+/* Columns [j0, j1): per NR-column micro-panel, pack it and sweep all filter
+ * micro-panels against it (the B micro-panel stays L1-hot). */
+static void convg_fwd_worker(void *pv, int j0, int j1, int worker) {
     const tk_convg_fwd_ctx *c = (const tk_convg_fwd_ctx *)pv;
     const tk_conv_geom *g = &c->g;
     const int MR = TK_CONV_MR, NR = TK_CONV_NR;
     float *Bp = c->Bp + (size_t)worker * conv_bp_stride(g->kdim);
-    for (int pan = p0; pan < p1; pan++) {
-        const long j0 = (long)pan * TK_CONV_NC;
-        const int nc = (g->ncols - j0 < TK_CONV_NC) ? (int)(g->ncols - j0)
-                                                    : TK_CONV_NC;
-        for (int jb = 0; jb < nc; jb += NR * TK_CONV_PB) {
-            const int nb = (nc - jb < NR * TK_CONV_PB) ? nc - jb
-                                                       : NR * TK_CONV_PB;
-            convg_pack_B(c->X, Bp, g, j0 + jb, nb);
-            for (int jr = 0; jr < nb; jr += NR) {
-                const int nf = (nb - jr < NR) ? nb - jr : NR;
-                const float *restrict Bmp =
-                    Bp + (size_t)(jr / NR) * g->kdim * NR;
-                for (int oc0 = 0; oc0 < g->out_c; oc0 += MR) {
-                    const int m = (g->out_c - oc0 < MR) ? g->out_c - oc0 : MR;
-                    float Ct[TK_CONV_MR * TK_CONV_NR];
-                    convg_kern(g->kdim,
-                               c->Ap + (size_t)(oc0 / MR) * g->kdim * MR,
-                               Bmp, Ct);
-                    convg_store(Ct, c->Z, c->Y, c->bias, g, c->act,
-                                oc0, m, j0 + jb + jr, nf);
-                }
+    for (int jb = j0; jb < j1; jb += NR * TK_CONV_PB) {
+        const int nb = (j1 - jb < NR * TK_CONV_PB) ? j1 - jb : NR * TK_CONV_PB;
+        convg_pack_B(c->X, Bp, g, jb, nb);
+        for (int jr = 0; jr < nb; jr += NR) {
+            const int nf = (nb - jr < NR) ? nb - jr : NR;
+            const float *restrict Bmp = Bp + (size_t)(jr / NR) * g->kdim * NR;
+            for (int oc0 = 0; oc0 < g->out_c; oc0 += MR) {
+                const int m = (g->out_c - oc0 < MR) ? g->out_c - oc0 : MR;
+                float Ct[TK_CONV_MR * TK_CONV_NR];
+                convg_kern(g->kdim, c->Ap + (size_t)(oc0 / MR) * g->kdim * MR,
+                           Bmp, Ct);
+                convg_store(Ct, c->Z, c->Y, c->bias, g, c->act,
+                            oc0, m, jb + jr, nf);
             }
         }
     }
@@ -690,19 +674,15 @@ static int conv_fwd_gemm(const float *X, const float *K, const float *bias,
                          float *Z, float *Y, const tk_conv_geom *g,
                          tk_activation_t act, int T) {
     const int mpanels = (g->out_c + TK_CONV_MR - 1) / TK_CONV_MR;
-    const int panels = (int)((g->ncols + TK_CONV_NC - 1) / TK_CONV_NC);
-    if (panels == 1) T = 1;
-    /* Worker ids span the whole pool (main thread takes the LAST id), so the
-     * per-worker B scratch is sized by pool width even if panels < T. */
-    const int Tw = T;
     float *Ap = malloc((size_t)mpanels * TK_CONV_MR * g->kdim * sizeof(float));
-    float *Bp = malloc((size_t)Tw * conv_bp_stride(g->kdim) * sizeof(float));
+    float *Bp = malloc((size_t)T * conv_bp_stride(g->kdim) * sizeof(float));
     if (!Ap || !Bp) { free(Ap); free(Bp); return 0; }
     convg_pack_A(K, Ap, g->out_c, g->kdim);
 
     tk_convg_fwd_ctx c = { X, bias, Ap, Z, Y, Bp, *g, act };
-    if (T > 1) tk_parallel_for_n(panels, 1, T, convg_fwd_worker, &c);
-    else       convg_fwd_worker(&c, 0, panels, 0);
+    if (T > 1) tk_parallel_for_n((int)g->ncols, TK_CONV_NR * TK_CONV_PB, T,
+                                 convg_fwd_worker, &c);
+    else       convg_fwd_worker(&c, 0, (int)g->ncols, 0);
     free(Ap); free(Bp);
     return 1;
 }
@@ -868,10 +848,11 @@ typedef struct {
     float *dKp;                  /* one zeroed out_c*kdim slice per worker */
     float *Ap, *Bp;              /* per-worker pack scratch */
     tk_conv_geom g;
+    int jc;                      /* columns per chunk, <= TK_CONV_JC */
 } tk_convb_dk_ctx;
 
 /* dK chunks [c0, c1): each chunk is a full (out_c x kdim) GEMM update over
- * TK_CONV_JC columns, accumulated into this worker's dK partial. */
+ * up to TK_CONV_JC columns, accumulated into this worker's dK partial. */
 static void convb_dk_worker(void *pv, int c0, int c1, int worker) {
     const tk_convb_dk_ctx *c = (const tk_convb_dk_ctx *)pv;
     const tk_conv_geom *g = &c->g;
@@ -881,9 +862,8 @@ static void convb_dk_worker(void *pv, int c0, int c1, int worker) {
     float *Bp = c->Bp + (size_t)worker * TK_CONV_PB * NR * TK_CONV_JC;
     float *dKp = c->dKp + (size_t)worker * g->out_c * g->kdim;
     for (int ch = c0; ch < c1; ch++) {
-        const long j0 = (long)ch * TK_CONV_JC;
-        const int jc = (g->ncols - j0 < TK_CONV_JC) ? (int)(g->ncols - j0)
-                                                    : TK_CONV_JC;
+        const long j0 = (long)ch * c->jc;
+        const int jc = (g->ncols - j0 < c->jc) ? (int)(g->ncols - j0) : c->jc;
         convb_pack_dzT(c->dZ, Ap, g, j0, jc);
         for (int kb = 0; kb < g->kdim; kb += NR * TK_CONV_PB) {
             const int nt = (g->kdim - kb < NR * TK_CONV_PB) ? g->kdim - kb
@@ -1014,25 +994,24 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
     const int mpad = (g->out_c + MR - 1) / MR * MR;
     const int ktpanels = (g->kdim + MR - 1) / MR;
     const size_t ksz = (size_t)g->out_c * g->kdim;
-    const int Tw = T;
 
     float *dZ  = malloc((size_t)g->n * g->out_sz * sizeof(float));
-    float *dKp = calloc((size_t)Tw * ksz + (db ? (size_t)Tw * g->out_c : 0),
+    float *dKp = calloc((size_t)T * ksz + (db ? (size_t)T * g->out_c : 0),
                         sizeof(float));
     /* dzT pack (mpad x JC per worker) + one colsT pack burst
      * (PB*NR x JC per worker), one allocation. */
-    float *Ap  = malloc((size_t)Tw * (mpad + TK_CONV_PB * NR) * TK_CONV_JC
+    float *Ap  = malloc((size_t)T * (mpad + TK_CONV_PB * NR) * TK_CONV_JC
                         * sizeof(float));
     float *Kt = NULL, *B3 = NULL;
     if (dX) {
         Kt = malloc((size_t)ktpanels * MR * g->out_c * sizeof(float));
-        B3 = malloc((size_t)Tw * g->out_c * NR * sizeof(float));
+        B3 = malloc((size_t)T * g->out_c * NR * sizeof(float));
     }
     if (!dZ || !dKp || !Ap || (dX && (!Kt || !B3))) {
         free(dZ); free(dKp); free(Ap); free(Kt); free(B3);
         return 0;
     }
-    float *dbp = db ? dKp + (size_t)Tw * ksz : NULL;
+    float *dbp = db ? dKp + (size_t)T * ksz : NULL;
 
     /* pass 1: dZ = dY * act'(Z), db partials (samples split, no races) */
     tk_convb_dz_ctx cz = { Z, dY, dZ, dbp, *g, act };
@@ -1040,20 +1019,25 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
     else       convb_dz_worker(&cz, 0, g->n, 0);
 
     /* pass 2: dK over column chunks, per-worker partials + reduction */
-    const int nchunks = (int)((g->ncols + TK_CONV_JC - 1) / TK_CONV_JC);
+    int nchunks = (int)((g->ncols + TK_CONV_JC - 1) / TK_CONV_JC), jc = TK_CONV_JC;
+    if (T > 1 && nchunks < 8 * T) {          /* few chunks: same number for everyone */
+        nchunks = (nchunks + T - 1) / T * T;
+        jc = (int)((g->ncols + nchunks - 1) / nchunks);
+        nchunks = (int)((g->ncols + jc - 1) / jc);
+    }
     tk_convb_dk_ctx ck = { X, dZ, dKp, Ap,
-                           Ap + (size_t)Tw * mpad * TK_CONV_JC, *g };
+                           Ap + (size_t)T * mpad * TK_CONV_JC, *g, jc };
     if (T > 1) tk_parallel_for_n(nchunks, 1, T, convb_dk_worker, &ck);
     else       convb_dk_worker(&ck, 0, nchunks, 0);
 
     memcpy(dK, dKp, ksz * sizeof(float));
-    for (int t = 1; t < Tw; t++) {
+    for (int t = 1; t < T; t++) {
         const float *pt = dKp + (size_t)t * ksz;
         for (size_t i = 0; i < ksz; i++) dK[i] += pt[i];
     }
     if (db) {
         memcpy(db, dbp, (size_t)g->out_c * sizeof(float));
-        for (int t = 1; t < Tw; t++) {
+        for (int t = 1; t < T; t++) {
             const float *pt = dbp + (size_t)t * g->out_c;
             for (int i = 0; i < g->out_c; i++) db[i] += pt[i];
         }
@@ -1104,7 +1088,7 @@ void tk_conv2d_forward_f32(const float *X, const float *K, const float *bias,
     const int npatch = oh * ow, kdim = in_c * kh * kw;
     const size_t work = (size_t)n * out_c * npatch * kdim;   /* MACs per call */
 
-    if (work >= TK_CONV_GEMM_MIN_MACS) {          /* big shapes: batch GEMM */
+    if (npatch >= TK_CONV_GEMM_MIN_PATCH) {       /* the usual case: batch GEMM */
         const tk_conv_geom g = conv_geom(n, in_c, in_h, in_w, out_c, kh, kw,
                                          stride, pad, oh, ow);
         const int Tg = tk_threads_for(work, TK_MT_FULL_CONV);
@@ -1290,7 +1274,7 @@ void tk_conv2d_backward_f32(const float *X, const float *K, const float *Z,
 
     const size_t work = (size_t)n * out_c * npatch * kdim;
 
-    if (work >= TK_CONV_GEMM_MIN_MACS) {          /* big shapes: batch GEMM */
+    if (npatch >= TK_CONV_GEMM_MIN_PATCH) {       /* the usual case: batch GEMM */
         const tk_conv_geom g = conv_geom(n, in_c, in_h, in_w, out_c, kh, kw,
                                          stride, pad, oh, ow);
         const int Tg = tk_threads_for(work, TK_MT_FULL_CONV);
