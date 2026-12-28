@@ -20,8 +20,8 @@ TK_API int tk_conv2d_out_dim(int in, int k, int stride, int pad);
  *   X    : n x in_c x in_h x in_w
  *   K    : out_c x in_c x kh x kw
  *   bias : out_c, or NULL
- *   Z    : n x out_c x out_h x out_w pre-activation, or NULL if act ==
- *          TK_ACT_IDENTITY and only Y is wanted (backward needs Z)
+ *   Z    : n x out_c x out_h x out_w pre-activation, or NULL if no backward
+ *          pass follows; Y is the same either way
  *   Y    : n x out_c x out_h x out_w, Y = act(Z)
  * im2col + GEMM (Chellapilla et al., 2006), one sample's patch matrix at a
  * time; accumulates in float32. */

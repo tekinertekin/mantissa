@@ -56,7 +56,7 @@ test set — only the storage type changes:
 | bfloat16 | 1-8-7 | 2 | 15.3 KB | 81.25 % |
 | fp8 E5M2 | 1-5-2 | 1 | 7.7 KB | 81.25 % |
 | **tekin8 (fp8 E4M3)** | **1-4-3** | **1** | **7.7 KB** | **81.10 %** |
-| fp4 E2M1 (MXFP4) | 1-2-1 | ½ | 3.8 KB | 12.63 % → **78.85 %** with block scaling |
+| fp4 E2M1 (MXFP4) | 1-2-1 | ½ | 3.8 KB (4.1 with scales) | 12.63 % → **78.85 %** with block scaling |
 
 **fp8 holds float32 accuracy at 4× less memory** (−0.1 pt); fp16/bf16 are
 effectively lossless at 2×. fp4 is a step too far for *naïve* post-training
@@ -64,8 +64,9 @@ quantization: its magnitudes run 0.5 to 6, so weights with std ~0.05 quantize
 almost entirely to zero.
 
 **Per-block scaling fixes that.** With one shared power-of-two scale per 32
-elements (MX v1.0, stored as an E8M0 byte), the same 4-bit weights give
-**78.85 %** against float32's 79.57 % — at 3.8 KB instead of 30.6 KB. Pass
+elements (MX v1.0, stored as an E8M0 byte), 4-bit weights give **78.85 %**
+against 79.57 % for float32 in the same run (a separate training run from the
+rest of the table) — at 4.1 KB, scales included, instead of 30.6 KB. Pass
 `MANTISSA_BLOCKED=1` to the demo, or use `prepare_blocked()` from Python. It
 costs throughput: the blocked kernel measures 3.4–4.7× slower than the flat one,
 uniformly across storage types, because the scale is applied per block. Use it
@@ -253,7 +254,8 @@ both forward and backward (the per-kernel numbers above are single-thread):
 Scaling is sub-linear because GEMV does only ~2 FLOPs per byte, so it saturates
 memory bandwidth before compute — float32 (twice the bytes) barely gains, which
 is exactly why the narrow default matters. Small layers run serially (below a
-work threshold) so the pool never hurts the millions-of-small-calls case; set
+work threshold) so the pool never hurts the millions-of-small-calls case, and
+mid-sized ones use four threads rather than waking every core; set
 `MANTISSA_THREADS` to tune. Numbers are laptop-noisy.
 
 **Backward pass** (`make DTYPE=<n> benchbp`, same 2048×2048 layer):
@@ -298,7 +300,8 @@ bias-using feed-forward). Run it: `make mlp`.
 
 The reverse pass mirrors the forward core: `tk_linear_backward` computes the
 weight, bias, and input gradients for a dense layer; `tk_sgd_step` updates
-narrow-stored weights; `tk_loss` (MSE / BCE) seeds the gradient. No autograd
+narrow-stored weights; `tk_loss` (MSE / BCE) seeds the gradient, and `tk_bce_logits` does
+sigmoid and BCE in one stable step. No autograd
 graph — the caller drives the layers, keeping everything explicit and
 inspectable.
 
@@ -316,11 +319,11 @@ end to end, in the default **bfloat16**:
 
 ```
 Training XOR  (dtype=bfloat16, stochastic_rounding=1)
-  epoch    0  loss 0.31523
-  epoch 1000  loss 0.00035
-  epoch 4000  loss 0.00007
+  epoch    0  loss 0.32280
+  epoch 1000  loss 0.00036
+  epoch 4000  loss 0.00008
 predictions:
-  (0,0) -> 0.004   (0,1) -> 0.990   (1,0) -> 0.991   (1,1) -> 0.009
+  (0,0) -> 0.004   (0,1) -> 0.989   (1,0) -> 0.992   (1,1) -> 0.011
 ```
 
 That it converges in bf16 is the point of **stochastic rounding** (config
@@ -334,9 +337,9 @@ Measured — same XOR run, 4000 epochs, round-to-nearest vs SR (`make DTYPE=<n> 
 
 | dtype    | round-to-nearest | stochastic rounding |
 |----------|:----------------:|:-------------------:|
-| float32  | 0.00008 | 0.00008 *(SR is a no-op)* |
-| bfloat16 | 0.01090 | 0.00009 |
-| tekin8   | **0.24862 — stalled** | **0.00008 — converged** |
+| float32  | 0.00007 | 0.00007 *(SR is a no-op)* |
+| bfloat16 | 0.00662 | 0.00007 |
+| tekin8   | **0.28018 — stalled** | **0.00002 — converged** |
 
 In the 1-byte type, plain rounding never learns XOR; stochastic rounding does.
 That is the whole reason the technique exists.
@@ -455,15 +458,16 @@ The low-precision frontier moves fast; `mantissa` tracks it deliberately:
   ≤8-bit inference on zero-centered weights.
 - **IEEE P3109** — an emerging standard for ML arithmetic formats.
 
-`mantissa` implements the *element* formats (E4M3, E5M2, E2M1); block-level
-microscaling (a shared per-block scale) is the next planned step. **The
+`mantissa` implements the *element* formats (E4M3, E5M2, E2M1) and an MX-style
+block-scaled inference path on top of them (`tk_quantize_blocked`,
+`tk_linear_forward_blocked`): one E8M0 scale per block, fp4 packed two to a
+byte. **The
 conv/pool primitives landed in v0.2.1** (`conv.h`): im2col + register-blocked
 GEMM convolution, max pooling with argmax scatter, a batched dense head, fused
 softmax-cross-entropy and plain-f32 SGD — the full CNN training family,
 gradient-checked (`make testconv`) and benched at LeNet-5/VGG shapes
-(`make benchconv`; VGG 64→64@3×3 forward 199 GFLOP/s threaded on M4). This
-family is deliberately pure float32: narrow-storage conv stays on the roadmap,
-gated on the same block-scaling work as the 4-bit packing. Recurrent backward
+(`make benchconv`; VGG 64→64@3×3 forward ~470 GFLOP/s threaded on M4). This
+family is deliberately pure float32; narrow-storage conv stays on the roadmap. Recurrent backward
 will reuse the same gradient and optimizer pieces.
 
 ## Project layout

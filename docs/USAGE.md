@@ -219,6 +219,8 @@ back the other-language demos in [`clients/`](../clients).
 #include "backprop.h"
 
 float loss = tk_loss(y, target, dy, n, TK_LOSS_MSE);   // seeds dL/dy
+// binary targets: skip the sigmoid layer and take the logits directly
+// float loss = tk_bce_logits(z, target, dz, n);       // seeds dL/dz
 
 // dense-layer backward: fills dW, db (or NULL), dx (or NULL)
 tk_linear_backward(W, x, z /*pre-activation*/, dy, dW, db, dx,
@@ -233,6 +235,7 @@ tk_sgd_step(W, dW, out_dim * in_dim, &opt, &rng);   // W -= lr*(dW + reg)
 - Dropout: `tk_dropout_forward(y, mask, n, rate, &rng)` /
   `tk_dropout_backward(dy, mask, n, rate)`.
 - `tk_rng rng = tk_rng_seed(seed)` drives dropout masks and stochastic rounding.
+  Any seed is fine, small consecutive ones included.
 
 Worked end-to-end trainer: [`examples/train_xor.c`](../examples/train_xor.c)
 (`make train`). Gradient check: `make testbp`.
@@ -243,9 +246,10 @@ The conv family (`conv.h`, since v0.2.1) is pure **float32** end to end — no
 storage-dtype quantization on the training path (narrow-storage conv is a
 roadmap item). Layout is **NCHW**, row-major, batch outermost; every buffer is
 caller-allocated. Convolution is im2col + a register-blocked GEMM (Chellapilla
-et al., 2006), one sample's patch matrix at a time, threaded across the batch.
+et al., 2006) over the whole batch, threaded.
 Max pooling uses floor semantics (no padding: `out = (in - pool)/stride + 1`,
-ragged edges dropped) and hands the backward its argmax indices.
+ragged edges dropped) and hands the backward its argmax indices; pass
+`argmax = NULL` (`None` in Python) for inference.
 
 ```c
 #include "conv.h"
@@ -268,10 +272,10 @@ tk_sgd_update_f32(K, dK, 6*1*5*5, 0.05f);                   /* plain f32 SGD */
 ```
 
 `Z` is the saved pre-activation the backward needs (pass `NULL` with
-`TK_ACT_IDENTITY` if you only want `Y`); `dK`/`db` come back summed over the
+`TK_ACT_IDENTITY`, or whenever no backward pass follows); `dK`/`db` come back summed over the
 batch. Gradient checks: `make testconv`. Shapes bench: `make benchconv` —
-measured (M4, float32): VGG-block 64×32×32 → 64@3×3 forward 24.4 ms serial /
-6.1 ms threaded (199 GFLOP/s), backward 52.6 / 14.8 ms.
+measured (M4, float32, batch 16): VGG-block 64×32×32 → 64@3×3 forward 11.9 ms
+serial / 2.6 ms threaded (~470 GFLOP/s), backward 28.7 / 6.5 ms.
 
 The same family from Python (zero-copy on C-contiguous float32 / int32 numpy
 arrays; feature-detect with `hasattr(tk, "conv2d_forward")`):
@@ -308,6 +312,7 @@ Runnable cross-check: [`python/test_conv_binding.py`](../python/test_conv_bindin
 | Just a dot product | `tk_dot` |
 | Apply an activation over a vector | `tk_activate` |
 | Loss + seed gradient | `tk_loss` |
+| Sigmoid + binary cross-entropy, fused (loss + dz) | `tk_bce_logits` |
 | Dense layer backward | `tk_linear_backward` |
 | Update weights (SGD, L1/L2, SR) | `tk_sgd_step` / `tk_optim_default` |
 | One float32 training step (FFI-friendly) | `tk_train_step_f32` |

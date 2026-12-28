@@ -33,9 +33,9 @@ has moved once already:
   float32 significand goes, multiply by 2^(254−bias), done. Worth **1.5–2.3×**
   across GEMV, batch GEMM and the dense backward (paired A/B, bit-identical over
   all 256 encodings).
-- It is now a **SIMD** problem. float32, bf16 and fp16 each have a hand-written
-  NEON kernel in `tk__dot4`; tekin8 does not, so it runs the portable loop. That,
-  not the conversion, is what remains of the gap.
+- Then it was a **SIMD** problem: float32, bf16 and fp16 had a hand-written NEON
+  kernel in `tk__dot4` and tekin8 ran the portable loop. It has a vector read of
+  its own since v0.2.10 (below), which narrows the gap but does not close it.
 
 The lesson survives its own fix: byte count only pays if the hot path can *read*
 those bytes cheaply — which is why the next two sections exist.

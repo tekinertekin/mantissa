@@ -102,19 +102,18 @@ recording because the lesson outlived its first fix:
   branch-free (shift the exp:mantissa field into a float32 significand, multiply
   by `2^(254−bias)`) — 1.5–2.3× across GEMV, batch GEMM and the dense backward,
   bit-identical over all 256 encodings.
-- It is *now* the missing SIMD kernel. float32/bf16/fp16 each have a hand-written
-  NEON kernel in `tk__dot4`; tekin8, e5m2 and fp4 fall through to the portable
-  loop. That gap is what remains.
+- Then it was the missing SIMD kernel. tekin8, tekin32 and fp4 have since gained
+  vector loaders for `tk__dot4` as well; only e5m2 still runs the portable loop,
+  because its explicit NEON read measured slower (see the rejected list).
 
 The general lesson stands either way: narrow storage only converts to speed when
 the read is cheap (a shift), hardware-accelerated (F16C, AVX512-BF16, Blackwell
 FP8 tensor cores), *and* fed by a vector kernel. Byte count alone buys nothing.
 
-One further byte-count caveat, currently unaddressed: **fp4 is stored one element
-per byte** (`tk_fp4_t` is a `uint8_t` holding a 4-bit value), so it has the same
+One further byte-count caveat: on the plain path **fp4 is stored one element per
+byte** (`tk_fp4_t` is a `uint8_t` holding a 4-bit value), so it has the same
 footprint and the same memory traffic as tekin8 — a 2048² weight matrix is 4.0 MB
-in both. Packing two elements per byte is the outstanding structural win for that
-format, in footprint and in bandwidth alike.
+in both. Only the block-scaled path packs two elements per byte.
 
 ### Conversion: hot path vs cold path
 
@@ -518,6 +517,16 @@ concrete version of the warning that two measurements taken at different
 moments compare two different machines.
 
 ### Optimizations measured and rejected
+
+- **Pooling other windows a tap at a time** (loop over the window outside, over
+  the output row inside, so that the row vectorizes the way 2x2/2 does) — 4-7x
+  *slower* than one scalar loop per window on seven shapes from 2x2/1 to 7x7/7.
+  Also rejected there: testing for nan inside the window loop (a branch per
+  value, up to 7x slower) and compiling a separate nan-free copy of the loop
+  (1.07-1.27x against 1.02-1.17x for passing a flag). A plain per-plane scan
+  shipped instead.
+- **Leftover rows through the 4-row kernel for packed fp4** — 1.2x slower at ten
+  outputs; unpacking four rows costs more than one or two single-row dots.
 
 Several textbook optimizations were tried and dropped because the measurement
 disagreed with the theory. Recorded here so they are not re-attempted.
@@ -1129,8 +1138,8 @@ interleaved medians), trajectories bit-identical. L1/L2/SR fall back to the
 scalar loop.
 
 `make benchbp` quantifies it on the XOR run (4000 epochs, final loss): in the
-1-byte tekin8, round-to-nearest stalls at 0.249 (never learns) while stochastic
-rounding reaches 0.00008; in bfloat16, 0.011 vs 0.00009; in float32 the two are
+1-byte tekin8, round-to-nearest stalls at 0.280 (never learns) while stochastic
+rounding reaches 0.00002; in bfloat16, 0.0066 vs 0.00007; in float32 the two are
 identical, as expected.
 
 **L1/L2** fold into the gradient at the optimizer step (`g += l2·w`,
@@ -1144,6 +1153,10 @@ sigmoid, relu, and gelu. Finite-difference gradient checking is the standard way
 to prove a hand-written backward pass matches its forward pass.
 
 ## 6. Gradient-free training — a spike, and what it does not show
+
+*(Numbers in this section predate v0.2.12, which changed how `tk_rng_seed` mixes
+the seed. The conclusions do not rest on a particular stream, but a rerun prints
+different digits.)*
 
 `examples/neuroevolve_xor.c` (`make evolve`) evolves the 2-4-1 XOR MLP's
 parameters with a genetic algorithm instead of back-propagating them. It is a
