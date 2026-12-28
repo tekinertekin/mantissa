@@ -9,6 +9,7 @@ Python code exercises float32, bfloat16, fp8, ... just by rebuilding the lib.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import sys
 import weakref as _weakref
@@ -380,7 +381,7 @@ class Mantissa:
                 Wc, bc, Xc, tc, n_samples, out_dim, in_dim, act, lr,
                 oc, ctypes.byref(mc) if mistakes else None)
             m = mc.value if mistakes else None
-            if loss != loss:
+            if math.isnan(loss):
                 _check_range(order, n_samples, "order")
         if W_wb:
             W_wb()
@@ -583,7 +584,7 @@ class Mantissa:
         yc = _as_c_int32(labels, n, "labels")
         dc, d_wb = _as_c_float(dlogits, n * classes, "dlogits")
         loss = self._lib.tk_softmax_xent_f32(lc, yc, dc, n, classes)
-        if loss != loss:
+        if math.isnan(loss):
             _check_range(labels, classes, "labels")
         if d_wb:
             d_wb()
@@ -826,7 +827,7 @@ class Session:
             self._fp(logits, n * classes, "logits"),
             self._ip(labels, n, "labels"),
             self._fp(dlogits, n * classes, "dlogits"), n, classes)
-        if loss != loss:
+        if math.isnan(loss):
             _check_range(labels, classes, "labels")
         return float(loss)
 
@@ -936,7 +937,7 @@ class Trainer:
             self._Wp, self._bp, self._Xp, self._tp,
             self.n_samples, self.out_dim, self.in_dim, act, lr,
             oc, ctypes.byref(mc) if mistakes else None)
-        if loss != loss:
+        if math.isnan(loss):
             _check_range(order, self.n_samples, "order")
         return (float(loss), mc.value) if mistakes else float(loss)
 

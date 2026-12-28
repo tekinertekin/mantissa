@@ -381,7 +381,7 @@ void tk_quantize_blocked(const float *restrict src, tk_scalar_t *restrict dst,
         float amax = 0.0f;
         for (int i = 0; i < len; i++) {
             float a = src[b0 + i] < 0.0f ? -src[b0 + i] : src[b0 + i];
-            if (a > amax || a != a) amax = a;      /* nan sticks */
+            if (a > amax || isnan(a)) amax = a;    /* nan sticks */
         }
         uint8_t sb = tk_e8m0_from_amax(amax);
         float inv = 1.0f / tk_e8m0_to_float(sb);   /* exact: a power of two */
