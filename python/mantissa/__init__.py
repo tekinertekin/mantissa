@@ -506,7 +506,8 @@ class Mantissa:
         """Max pooling, no padding, floor semantics: oh = (in_h - pool)//stride
         + 1 (ragged edges dropped). Y: n*c*oh*ow float32; argmax: same shape,
         int32 (pass a numpy int32 array — it receives each winner's flat
-        h*in_w + w index, which maxpool2d_backward consumes). Returns Y."""
+        h*in_w + w index, which maxpool2d_backward consumes), or None for
+        inference. Returns Y."""
         oh = self.conv2d_out_dim(in_h, pool, stride, 0)
         ow = self.conv2d_out_dim(in_w, pool, stride, 0)
         ysz = n * c * oh * ow
@@ -520,7 +521,7 @@ class Mantissa:
                 and argmax.dtype != _np.int32:
             raise TypeError(f"argmax: needs an int32 numpy array (it is "
                             f"written by C); got dtype={argmax.dtype}")
-        ac = _as_c_int32(argmax, ysz, "argmax")
+        ac = _as_c_int32(argmax, ysz, "argmax") if argmax is not None else None
         self._lib.tk_maxpool2d_f32(Xc, Yc, ac, n, c, in_h, in_w, pool, stride)
         if Y_wb:
             Y_wb()
@@ -793,7 +794,8 @@ class Session:
         ysz = n * c * oh * ow
         self._lib.tk_maxpool2d_f32(
             self._fp(X, n * c * in_h * in_w, "X"), self._fp(Y, ysz, "Y"),
-            self._ip(argmax, ysz, "argmax"), n, c, in_h, in_w, pool, stride)
+            self._ip(argmax, ysz, "argmax") if argmax is not None else None,
+            n, c, in_h, in_w, pool, stride)
         return Y
 
     def maxpool2d_backward(self, dY, argmax, dX, n, c, in_h, in_w,

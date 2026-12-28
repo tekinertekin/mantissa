@@ -49,7 +49,9 @@ TK_API void tk_conv2d_backward_f32(const float *X, const float *K, const float *
  * + 1, so a ragged right/bottom edge narrower than the window is dropped.
  *   Y      : n x c x oh x ow
  *   argmax : same shape, int32: flat index (h*in_w + w) of the winner within
- *            its channel plane -- exactly what the backward scatter needs. */
+ *            its channel plane -- exactly what the backward scatter needs.
+ *            NULL if there is no backward pass to feed.
+ * The first maximum wins a tie; a nan in the window wins over any number. */
 TK_API void tk_maxpool2d_f32(const float *X, float *Y, int32_t *argmax,
                              int n, int c, int in_h, int in_w,
                              int pool, int stride);

@@ -606,6 +606,43 @@ static void test_dense_leftover_rows(void) {
     check_ok(worst < 2e-6f, "dense forward: out_dim 1..%d matches float64 (max err %.1e)", OMAX, worst);
 }
 
+/* Every window/stride against a plain reference: values, first-maximum index,
+ * argmax left out, and a nan that must come through with its own index. */
+static void test_maxpool_reference(void) {
+    enum { N = 3, C = 5, H = 13, W = 17, SZ = N * C * H * W };
+    static float X[SZ], Y[SZ], Y2[SZ];
+    static int32_t am[SZ];
+    tk_rng rng = tk_rng_seed(61);
+    int bad = 0;
+    for (int pool = 1; pool <= 4; pool++)
+        for (int stride = 1; stride <= 4; stride++)
+            for (int with_nan = 0; with_nan < 2; with_nan++) {
+                for (int i = 0; i < SZ; i++)      /* few levels: ties are common */
+                    X[i] = floorf(tk_rng_f01(&rng) * 6.0f) - 3.0f;
+                if (with_nan)
+                    for (int i = 0; i < SZ; i += 29) X[i] = NAN;
+                const int oh = tk_conv2d_out_dim(H, pool, stride, 0);
+                const int ow = tk_conv2d_out_dim(W, pool, stride, 0);
+                tk_maxpool2d_f32(X, Y, am, N, C, H, W, pool, stride);
+                tk_maxpool2d_f32(X, Y2, NULL, N, C, H, W, pool, stride);
+                for (int pl = 0; pl < N * C; pl++)
+                    for (int q = 0; q < oh * ow; q++) {
+                        const float *xp = X + pl * H * W;
+                        const int at = q / ow * stride * W + q % ow * stride;
+                        int best = at, seen = 0;
+                        for (int k = 0; k < pool * pool && !seen; k++) {
+                            const int i = at + k / pool * W + k % pool;
+                            if (isnan(xp[i])) { best = i; seen = 1; }
+                            else if (xp[i] > xp[best]) best = i;
+                        }
+                        const int o = pl * oh * ow + q;
+                        if (am[o] != best || memcmp(&Y[o], &Y2[o], 4)
+                            || (seen ? !isnan(Y[o]) : Y[o] != xp[best])) bad++;
+                    }
+            }
+    check_ok(bad == 0, "maxpool: 16 window/stride pairs match the reference (%d wrong)", bad);
+}
+
 int main(void) {
     printf("Conv/pool/dense-batch gradient check (float32, central differences):\n");
 
@@ -643,6 +680,7 @@ int main(void) {
     test_conv_training_reduces_loss();
 
     test_dense_leftover_rows();
+    test_maxpool_reference();
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }

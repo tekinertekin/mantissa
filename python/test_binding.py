@@ -491,6 +491,11 @@ def test_cnn_edges(tk):
     tk.maxpool2d(Xp, Yq, am32, 1, 1, 4, 4, 2, 2)
     check(np.all(am32 != -7) and np.array_equal(Yp, Yq),
           "maxpool2d int32 argmax: written (Y identical either way)")
+    Yn, Ys = np.empty(4, np.float32), np.empty(4, np.float32)
+    tk.maxpool2d(Xp, Yn, None, 1, 1, 4, 4, 2, 2)
+    tk.session().maxpool2d(Xp, Ys, None, 1, 1, 4, 4, 2, 2)
+    check(np.array_equal(Yn, Yq) and np.array_equal(Ys, Yq),
+          "maxpool2d argmax=None: same Y, through Mantissa and Session")
     # ... and the int32 argmax actually drives backward:
     dY = np.ones(4, dtype=np.float32)
     dX = np.empty(16, dtype=np.float32)
