@@ -446,6 +446,15 @@ static void test_blocked_accuracy(void) {
     const double tol = TK_MANT_BITS >= 7 ? 1e-3 : TK_MANT_BITS >= 3 ? 1e-2
                      : TK_MANT_BITS == 2 ? 2e-2 : 5e-2;
     check_ok(rel < tol, "%s error %.2e of |w||x| (limit %.0e)", tk_dtype_name(), rel, tol);
+
+    const float hostile[2] = { NAN, INFINITY };
+    for (int k = 0; k < 2; k++) {
+        W[I + 3] = hostile[k];                       /* row 1 only */
+        tk_quantize_blocked(W + I, Wq + TK_PACKED_BYTES(I), ws + NB, I);
+        tk_linear_forward_blocked(Wq, ws, xq, xs, NULL, y, O, I, TK_ACT_IDENTITY);
+        check_ok(!isfinite(y[1]) && isfinite(y[0]) && isfinite(y[2]),
+                 "a %s weight makes its own row non-finite", k ? "inf" : "nan");
+    }
 }
 
 /* NaN is intentionally NOT canonical: the encoders force a fixed quiet-NaN

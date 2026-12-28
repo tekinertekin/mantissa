@@ -327,8 +327,8 @@ static inline void tk_packed_set(tk_scalar_t *p, int i, tk_scalar_t v) { p[i] = 
 
 
 /* Byte b is the float32 exponent field, so the value is 2^(b-127) for
- * b in [1,254]. Byte 0 would be the subnormal encoding and 255 the inf/nan one,
- * which is why tk_e8m0_from_amax never produces them. */
+ * b in [1,254]. Byte 0 would be the subnormal encoding and is never produced;
+ * 255 decodes to inf and marks a block that held a nan or inf. */
 static inline float tk_e8m0_to_float(uint8_t b) {
     return tk__u2f((uint32_t)b << 23);
 }
@@ -351,7 +351,8 @@ static inline uint8_t tk_e8m0_from_amax(float amax) {
     /* A C-level constant, not #if: the preprocessor cannot compare floats, and
      * the compiler folds this away either way. */
     if (!TK_BLOCK_SCALED) return 127;             /* scale 1.0: a no-op */
-    if (!(amax > 0.0f)) return 127;               /* also catches nan -> scale 1 */
+    if (!(amax <= 3.4028235e38f)) return 255;     /* nan or inf in the block */
+    if (amax == 0.0f) return 127;
     int ea, em;
     float ma = frexpf(amax, &ea);
     float mm = frexpf(TK_MAX_MAG, &em);

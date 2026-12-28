@@ -372,7 +372,8 @@ static inline float tk_q(float v) { return TK_TO_FLOAT(TK_FROM_FLOAT(v)); }
 
 /* One E8M0 scale per TK_BLOCK elements, chosen from the block's peak magnitude,
  * then the elements are stored divided by it. A short trailing block is scaled
- * on the elements it has. */
+ * on the elements it has. tekin8 and fp4 cannot store nan, so a block holding a
+ * nan or inf says so through its scale and the outputs using it are non-finite. */
 void tk_quantize_blocked(const float *restrict src, tk_scalar_t *restrict dst,
                          uint8_t *restrict scales, int n) {
     for (int b0 = 0; b0 < n; b0 += TK_BLOCK) {
@@ -380,7 +381,7 @@ void tk_quantize_blocked(const float *restrict src, tk_scalar_t *restrict dst,
         float amax = 0.0f;
         for (int i = 0; i < len; i++) {
             float a = src[b0 + i] < 0.0f ? -src[b0 + i] : src[b0 + i];
-            if (a > amax) amax = a;
+            if (a > amax || a != a) amax = a;      /* nan sticks */
         }
         uint8_t sb = tk_e8m0_from_amax(amax);
         float inv = 1.0f / tk_e8m0_to_float(sb);   /* exact: a power of two */
