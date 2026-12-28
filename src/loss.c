@@ -4,7 +4,7 @@
 float tk_loss(const float *y, const float *target, float *grad, int n, tk_loss_t which) {
     if (n <= 0) return 0.0f;                 /* empty batch: 0, not 0/0 = NaN */
     const float inv = 1.0f / (float)n;
-    float sum = 0.0f;
+    double sum = 0.0;                        /* f32 stalls past 2^24 terms */
 
     if (which == TK_LOSS_BCE) {
         const float eps = 1e-7f;
@@ -13,7 +13,7 @@ float tk_loss(const float *y, const float *target, float *grad, int n, tk_loss_t
             sum    += -(target[i] * logf(p) + (1.0f - target[i]) * logf(1.0f - p));
             grad[i] = (p - target[i]) / (p * (1.0f - p)) * inv;   /* dL/dy */
         }
-        return sum * inv;
+        return (float)(sum * inv);
     }
 
     /* MSE: L = mean((y - t)^2),  dL/dy = 2 (y - t) / n */
@@ -22,7 +22,7 @@ float tk_loss(const float *y, const float *target, float *grad, int n, tk_loss_t
         sum     += d * d;
         grad[i]  = 2.0f * d * inv;
     }
-    return sum * inv;
+    return (float)(sum * inv);
 }
 
 float tk_bce_logits(const float *z, const float *target, float *dz, int n) {
