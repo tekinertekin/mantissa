@@ -444,6 +444,19 @@ def test_prepared(tk):
 
 # -- CNN-method edge contracts ------------------------------------------------------
 
+def test_prepared_is_a_snapshot(tk):
+    rng = np.random.default_rng(11)
+    W, b = (rng.standard_normal(n).astype(np.float32) for n in (6 * 40, 6))
+    x = rng.standard_normal(40).astype(np.float32)
+    for make in (tk.prepare, tk.prepare_blocked):
+        layer = make(W, 6, 40, bias=b.copy())
+        live = b.copy()
+        other = make(W, 6, 40, bias=live)
+        live += 100.0
+        check(np.array_equal(layer.forward(x), other.forward(x)),
+              f"{make.__name__}: changing bias later does not reach the layer")
+
+
 def test_cnn_edges(tk):
     rng = np.random.default_rng(11)
 
@@ -526,6 +539,7 @@ def main():
     test_session_gc(tk)
     test_session_matches_unbound(tk)
     test_prepared(tk)
+    test_prepared_is_a_snapshot(tk)
     test_cnn_edges(tk)
     print("FAILED" if failures else "ALL PASSED")
     return 1 if failures else 0

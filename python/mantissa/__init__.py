@@ -1043,7 +1043,8 @@ class PreparedBlocked:
 
         self._bias = None
         if bias is not None:
-            self._bias, _ = _as_c_float(bias, out_dim, "bias")
+            bp, _ = _as_c_float(bias, out_dim, "bias")
+            self._bias = (ctypes.c_float * out_dim)(*bp[:out_dim])   # a snapshot, like W
         self._xbuf = (ctypes.c_char * self._rowb)()
         self._xs = (ctypes.c_uint8 * self._nb)()
 
