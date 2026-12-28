@@ -694,14 +694,14 @@ static int conv_fwd_gemm(const float *X, const float *K, const float *bias,
     if (panels == 1) T = 1;
     /* Worker ids span the whole pool (main thread takes the LAST id), so the
      * per-worker B scratch is sized by pool width even if panels < T. */
-    const int Tw = (T > 1) ? tk_num_threads() : 1;
+    const int Tw = T;
     float *Ap = malloc((size_t)mpanels * TK_CONV_MR * g->kdim * sizeof(float));
     float *Bp = malloc((size_t)Tw * conv_bp_stride(g->kdim) * sizeof(float));
     if (!Ap || !Bp) { free(Ap); free(Bp); return 0; }
     convg_pack_A(K, Ap, g->out_c, g->kdim);
 
     tk_convg_fwd_ctx c = { X, bias, Ap, Z, Y, Bp, *g, act };
-    if (T > 1) tk_parallel_for(panels, convg_fwd_worker, &c);
+    if (T > 1) tk_parallel_for_n(panels, 1, T, convg_fwd_worker, &c);
     else       convg_fwd_worker(&c, 0, panels, 0);
     free(Ap); free(Bp);
     return 1;
@@ -1014,7 +1014,7 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
     const int mpad = (g->out_c + MR - 1) / MR * MR;
     const int ktpanels = (g->kdim + MR - 1) / MR;
     const size_t ksz = (size_t)g->out_c * g->kdim;
-    const int Tw = (T > 1) ? tk_num_threads() : 1;
+    const int Tw = T;
 
     float *dZ  = malloc((size_t)g->n * g->out_sz * sizeof(float));
     float *dKp = calloc((size_t)Tw * ksz + (db ? (size_t)Tw * g->out_c : 0),
@@ -1036,14 +1036,14 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
 
     /* pass 1: dZ = dY * act'(Z), db partials (samples split, no races) */
     tk_convb_dz_ctx cz = { Z, dY, dZ, dbp, *g, act };
-    if (T > 1) tk_parallel_for(g->n, convb_dz_worker, &cz);
+    if (T > 1) tk_parallel_for_n(g->n, 1, T, convb_dz_worker, &cz);
     else       convb_dz_worker(&cz, 0, g->n, 0);
 
     /* pass 2: dK over column chunks, per-worker partials + reduction */
     const int nchunks = (int)((g->ncols + TK_CONV_JC - 1) / TK_CONV_JC);
     tk_convb_dk_ctx ck = { X, dZ, dKp, Ap,
                            Ap + (size_t)Tw * mpad * TK_CONV_JC, *g };
-    if (T > 1) tk_parallel_for(nchunks, convb_dk_worker, &ck);
+    if (T > 1) tk_parallel_for_n(nchunks, 1, T, convb_dk_worker, &ck);
     else       convb_dk_worker(&ck, 0, nchunks, 0);
 
     memcpy(dK, dKp, ksz * sizeof(float));
@@ -1063,7 +1063,7 @@ static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
     if (dX) {
         convb_pack_Kt(K, Kt, g->out_c, g->kdim);
         tk_convb_dx_ctx cx = { dZ, Kt, dX, B3, *g };
-        if (T > 1) tk_parallel_for(g->n, convb_dx_worker, &cx);
+        if (T > 1) tk_parallel_for_n(g->n, 1, T, convb_dx_worker, &cx);
         else       convb_dx_worker(&cx, 0, g->n, 0);
     }
     free(dZ); free(dKp); free(Ap); free(Kt); free(B3);
@@ -1107,12 +1107,12 @@ void tk_conv2d_forward_f32(const float *X, const float *K, const float *bias,
     if (work >= TK_CONV_GEMM_MIN_MACS) {          /* big shapes: batch GEMM */
         const tk_conv_geom g = conv_geom(n, in_c, in_h, in_w, out_c, kh, kw,
                                          stride, pad, oh, ow);
-        const int Tg = (work >= TK_MT_MIN_WORK) ? tk_num_threads() : 1;
+        const int Tg = tk_threads_for(work, TK_MT_FULL_CONV);
         if (conv_fwd_gemm(X, K, bias, Z, Y, &g, (tk_activation_t)act, Tg))
             return;                               /* else: alloc failed, fall through */
     }
 
-    const int T = (work >= TK_MT_MIN_WORK && n > 1) ? tk_num_threads() : 1;
+    const int T = n > 1 ? tk_threads_for(work, TK_MT_FULL_CONV) : 1;
     float *cols = malloc((size_t)T * npatch * kdim * sizeof(float));
     if (!cols) {                                  /* no scratch: direct loops */
         conv_fwd_direct(X, K, bias, Z, Y, 0, n, in_c, in_h, in_w,
@@ -1123,7 +1123,7 @@ void tk_conv2d_forward_f32(const float *X, const float *K, const float *bias,
     tk_conv_fwd_ctx c = { X, K, bias, Z, Y, cols,
                           in_c, in_h, in_w, out_c, kh, kw, stride, pad,
                           oh, ow, (tk_activation_t)act };
-    if (T > 1) tk_parallel_for(n, conv_fwd_worker, &c);
+    if (T > 1) tk_parallel_for_n(n, 1, T, conv_fwd_worker, &c);
     else       conv_fwd_worker(&c, 0, n, 0);
     free(cols);
 }
@@ -1293,13 +1293,13 @@ void tk_conv2d_backward_f32(const float *X, const float *K, const float *Z,
     if (work >= TK_CONV_GEMM_MIN_MACS) {          /* big shapes: batch GEMM */
         const tk_conv_geom g = conv_geom(n, in_c, in_h, in_w, out_c, kh, kw,
                                          stride, pad, oh, ow);
-        const int Tg = (work >= TK_MT_MIN_WORK) ? tk_num_threads() : 1;
+        const int Tg = tk_threads_for(work, TK_MT_FULL_CONV);
         if (conv_bwd_gemm(X, K, Z, dY, dK, db, dX, &g,
                           (tk_activation_t)act, Tg))
             return;                               /* else: alloc failed, fall through */
     }
 
-    const int T = (work >= TK_MT_MIN_WORK && n > 1) ? tk_num_threads() : 1;
+    const int T = n > 1 ? tk_threads_for(work, TK_MT_FULL_CONV) : 1;
     /* Per-worker: im2col + dz + dcol scratch, and zeroed dK/db partials for
      * the batch-summed reduction (same pattern as tk_linear_backward's dx). */
     const size_t out_sz = (size_t)out_c * npatch;
@@ -1321,7 +1321,7 @@ void tk_conv2d_backward_f32(const float *X, const float *K, const float *Z,
     tk_conv_bwd_ctx c = { X, K, Z, dY, part, dbp, dX, cols, dz, dcol,
                           in_c, in_h, in_w, out_c, kh, kw, stride, pad,
                           oh, ow, (tk_activation_t)act };
-    if (T > 1) tk_parallel_for(n, conv_bwd_worker, &c);
+    if (T > 1) tk_parallel_for_n(n, 1, T, conv_bwd_worker, &c);
     else       conv_bwd_worker(&c, 0, n, 0);
 
     memcpy(dK, part, (size_t)out_c * kdim * sizeof(float));
@@ -1452,10 +1452,11 @@ void tk_linear_forward_batch_f32(const float *W, const float *X,
                                  const float *bias, float *Z, float *Y,
                                  int n, int out_dim, int in_dim, int act) {
     if (n <= 0 || out_dim <= 0) return;
-    if ((size_t)n * out_dim * in_dim >= TK_MT_MIN_WORK && tk_num_threads() > 1) {
+    const int T = tk_threads_for((size_t)n * out_dim * in_dim, TK_MT_FULL_DENSE);
+    if (T > 1) {
         tk_linb_ctx c = { W, X, bias, Z, Y, n, out_dim, in_dim,
                           (tk_activation_t)act };
-        tk_parallel_for(out_dim, linb_fwd_worker, &c);
+        tk_parallel_for_n(out_dim, 4, T, linb_fwd_worker, &c);
         return;
     }
     linb_fwd_range(W, X, bias, Z, Y, 0, out_dim, n, out_dim, in_dim,
@@ -1535,13 +1536,13 @@ void tk_linear_backward_batch_f32(const float *W, const float *X,
     }
     tk_linb_bwd_ctx c = { W, X, Z, dY, dW, db, dX, n, out_dim, in_dim,
                           (tk_activation_t)act };
-    const int mt = (size_t)n * out_dim * in_dim >= TK_MT_MIN_WORK
-                 && tk_num_threads() > 1;
-    if (mt) tk_parallel_for(out_dim, linb_bwd_rows_worker, &c);
+    /* dW and dX are one pass over the MACs each */
+    const int T = tk_threads_for((size_t)n * out_dim * in_dim, TK_MT_FULL_DENSE / 2);
+    if (T > 1) tk_parallel_for_n(out_dim, 1, T, linb_bwd_rows_worker, &c);
     else    linb_bwd_rows(X, Z, dY, dW, db, 0, out_dim, n, out_dim, in_dim,
                           (tk_activation_t)act);
     if (dX) {
-        if (mt) tk_parallel_for(n, linb_bwd_dx_worker, &c);
+        if (T > 1) tk_parallel_for_n(n, 1, T, linb_bwd_dx_worker, &c);
         else    linb_bwd_dx(W, Z, dY, dX, 0, n, out_dim, in_dim,
                             (tk_activation_t)act);
     }
@@ -1669,8 +1670,9 @@ static void tk__upsample_run(const float *src, float *dst, int n, int c,
     const int planes = n * c;
     tk_ups_ctx ctx = { src, dst, h, w, k, bwd };
     const size_t work = (size_t)planes * h * w * (size_t)k * k;
-    if (work >= TK_MT_MIN_WORK && tk_num_threads() > 1)
-        tk_parallel_for(planes, ups_worker, &ctx);
+    const int T = tk_threads_for(work, TK_MT_FULL_CONV);
+    if (T > 1)
+        tk_parallel_for_n(planes, 1, T, ups_worker, &ctx);
     else
         ups_worker(&ctx, 0, planes, 0);
 }

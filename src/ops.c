@@ -309,9 +309,10 @@ void tk_linear_forward(const tk_scalar_t *restrict W,
                        float *restrict y,
                        int out_dim, int in_dim,
                        tk_activation_t act) {
-    if ((size_t)out_dim * in_dim >= TK_MT_MIN_WORK && tk_num_threads() > 1) {
+    const int T = tk_threads_for((size_t)out_dim * in_dim, TK_MT_FULL_GEMV);
+    if (T > 1) {
         tk_gemv_ctx c = { W, x, bias, y, in_dim, act };
-        tk_parallel_for(out_dim, gemv_worker, &c);   /* split rows across the pool */
+        tk_parallel_for_n(out_dim, 4, T, gemv_worker, &c);   /* split rows across the pool */
     } else {
         gemv_range(W, x, bias, y, 0, out_dim, in_dim, act);
     }
@@ -380,10 +381,11 @@ void tk_linear_forward_batch(const tk_scalar_t *restrict W,
                              float *restrict Y,
                              int n_samples, int out_dim, int in_dim,
                              tk_activation_t act) {
-    if ((size_t)out_dim * in_dim * (size_t)(n_samples > 0) >= TK_MT_MIN_WORK
-        && tk_num_threads() > 1) {
+    if (n_samples <= 0) return;
+    const int T = tk_threads_for((size_t)n_samples * out_dim * in_dim, TK_MT_FULL_DENSE);
+    if (T > 1) {
         tk_gemm_ctx c = { W, X, bias, Y, n_samples, out_dim, in_dim, act };
-        tk_parallel_for(out_dim, gemm_worker, &c);   /* threads own row ranges */
+        tk_parallel_for_n(out_dim, 4, T, gemm_worker, &c);   /* threads own row ranges */
         return;
     }
     gemm_range(W, X, bias, Y, 0, out_dim, n_samples, out_dim, in_dim, act);
@@ -621,12 +623,13 @@ void tk_linear_forward_f32(const float *restrict W,
      * numerics -- results are bit-identical to the serial path. Threshold and
      * dispatch mirror tk_linear_forward; on the serial/small-layer path we call
      * the isolated serial routine to keep its auto-vectorized codegen. */
-    if ((size_t)out_dim * in_dim >= TK_MT_MIN_WORK && tk_num_threads() > 1) {
+    const int T = tk_threads_for((size_t)out_dim * in_dim, TK_MT_FULL_GEMV);
+    if (T > 1) {
         float *xq = (float *)malloc((size_t)in_dim * sizeof(float));
         if (xq) {
             for (int i = 0; i < in_dim; i++) xq[i] = tk_q(x[i]);
             tk_gemv_f32_ctx c = { W, xq, bias, y, in_dim, act };
-            tk_parallel_for(out_dim, gemv_f32_worker, &c);
+            tk_parallel_for_n(out_dim, 1, T, gemv_f32_worker, &c);
             free(xq);
             return;
         }

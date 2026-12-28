@@ -245,6 +245,34 @@ The multithread work threshold (`TK_MT_MIN_WORK = 1<<18`) was swept per dtype
 against this barrier cost and kept as one conservative constant — see the
 rejected list below.
 
+**Mid-sized jobs run on four threads.** The table above says a cache-resident
+layer is fastest at the P-core count, and the dispatch costs say small jobs
+should not wake ten threads, so between `TK_MT_MIN_WORK` and a second threshold
+the pool now wakes only three workers plus the caller. The workers wait in two
+groups, so the others stay asleep. Row ranges are cut at multiples of four, which
+keeps the 4-row kernel off its leftover path at every chunk edge.
+
+The second threshold depends on how much time a MAC takes, so each family has its
+own. Ten threads against four, M4, paired medians in µs:
+
+| job | MACs | 10 threads | 4 threads |
+|---|--:|--:|--:|
+| dense forward 32×84×120 | 0.3M | 26.6 | **11.8** |
+| dense forward 32×64×784 | 1.6M | 39.5 | **24.2** |
+| dense forward 64×256×784 | 12.8M | 148 | **113** |
+| dense forward 32×256×4096 | 33.6M | 301 | **281** |
+| dense backward 32×120×400 | 1.5M | 75.4 | **52.1** |
+| dense backward 64×256×784 | 12.8M | **315** | 327 |
+| dense backward 32×256×4096 | 33.6M | **583** | 819 |
+| bf16 GEMV 512×1024 | 0.5M | 29.4 | **13.5** |
+| bf16 GEMV 2048×2048 | 4.2M | **64** | 67 |
+| bf16 GEMV 4096×4096 | 16.8M | **263** | 357 |
+| conv backward, LeNet C1 | 2.8M | **327** | 412 |
+
+Hence `TK_MT_FULL_DENSE` = 2^24 (halved for backward, which makes two passes),
+`TK_MT_FULL_GEMV` = 2^22 and `TK_MT_FULL_CONV` = 2^21. They come from one
+machine; a pool of four threads or fewer never reaches them.
+
 ### The conv path: the batch is one GEMM
 
 The first conv implementation was per-sample: im2col one sample's patch

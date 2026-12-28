@@ -56,18 +56,18 @@ void tk_linear_backward(const tk_scalar_t *restrict W,
                         float *restrict dx,
                         int out_dim, int in_dim,
                         tk_activation_t act) {
-    const int T = ((size_t)out_dim * in_dim >= TK_MT_MIN_WORK) ? tk_num_threads() : 1;
+    const int T = tk_threads_for((size_t)out_dim * in_dim, TK_MT_FULL_GEMV);
 
     if (T > 1 && !dx) {                       /* no input gradient: pure row-parallel */
         tk_bwd_ctx c = { W, x, z, dy, dW, db, NULL, in_dim, act };
-        tk_parallel_for(out_dim, bwd_worker, &c);
+        tk_parallel_for_n(out_dim, 1, T, bwd_worker, &c);
         return;
     }
     if (T > 1) {                              /* dx is a reduction over rows */
         float *partials = calloc((size_t)T * in_dim, sizeof(float));
         if (partials) {                       /* each worker accumulates privately... */
             tk_bwd_ctx c = { W, x, z, dy, dW, db, partials, in_dim, act };
-            tk_parallel_for(out_dim, bwd_worker, &c);
+            tk_parallel_for_n(out_dim, 1, T, bwd_worker, &c);
             for (int i = 0; i < in_dim; i++) {  /* ...then sum the partials into dx */
                 float s = 0.0f;
                 for (int t = 0; t < T; t++) s += partials[(size_t)t * in_dim + i];
