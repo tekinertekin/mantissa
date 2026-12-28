@@ -17,6 +17,14 @@ CFLAGS  := -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
            -Iinclude -DTK_DTYPE=$(DTYPE) -fvisibility=hidden -pthread
 LDFLAGS := -lm -pthread
 
+# Extra flags for one run, e.g. `make EXTRA=-Werror test` or
+# `make EXTRA="-fsanitize=address,undefined -g" testconv`.
+EXTRA   ?=
+CFLAGS  += $(EXTRA)
+
+# The gradient checks always run at float32, whatever DTYPE says.
+F32FLAGS = $(filter-out -DTK_DTYPE=%,$(CFLAGS)) -DTK_DTYPE=0
+
 # Optional link-time optimization: `make LTO=1 bench`. Off by default so the
 # portable build stays reproducible; -flto moves inlining and vectorization to
 # link time, which also means compile-time -Rpass reports go quiet under it --
@@ -83,15 +91,13 @@ evolve: $(SRC) examples/neuroevolve_xor.c
 # Gradient check always runs at float32 (finite differences need precision).
 testbp: $(SRC) tests/test_backprop.c
 	@mkdir -p $(BUILD)
-	$(CC) -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
-	      -Iinclude -DTK_DTYPE=0 -o $(BUILD)/test_backprop $^ $(LDFLAGS)
+	$(CC) $(F32FLAGS) -o $(BUILD)/test_backprop $^ $(LDFLAGS)
 	@./$(BUILD)/test_backprop
 
 # Conv/pool/dense-batch/softmax gradient checks (float32, like testbp).
 testconv: $(SRC) tests/test_conv.c
 	@mkdir -p $(BUILD)
-	$(CC) -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
-	      -Iinclude -DTK_DTYPE=0 -o $(BUILD)/test_conv $^ $(LDFLAGS)
+	$(CC) $(F32FLAGS) -o $(BUILD)/test_conv $^ $(LDFLAGS)
 	@./$(BUILD)/test_conv
 
 # Vectorised narrow reads vs the scalar reads, bit-for-bit. Runs over the
@@ -100,8 +106,7 @@ testconv: $(SRC) tests/test_conv.c
 # longer has to include (and therefore exclude) ops.c itself.
 testsimd: $(SRC) tests/test_simd.c
 	@mkdir -p $(BUILD)
-	$(CC) -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
-	      -Iinclude -Isrc -DTK_DTYPE=$(DTYPE) -o $(BUILD)/test_simd $^ $(LDFLAGS)
+	$(CC) $(CFLAGS) -Isrc -o $(BUILD)/test_simd $^ $(LDFLAGS)
 	@./$(BUILD)/test_simd
 
 # CNN primitive contract / edge cases: out_dim table, 1x1-conv==dense,
@@ -113,8 +118,7 @@ testsimd: $(SRC) tests/test_simd.c
 # tests/test_edges.c ("runs under both...") to actually be true.
 testedge: $(SRC) tests/test_edges.c
 	@mkdir -p $(BUILD)
-	$(CC) -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
-	      -Iinclude -Isrc -DTK_DTYPE=0 -o $(BUILD)/test_edges $^ $(LDFLAGS)
+	$(CC) $(F32FLAGS) -Isrc -o $(BUILD)/test_edges $^ $(LDFLAGS)
 	@MANTISSA_THREADS=1 ./$(BUILD)/test_edges
 	@./$(BUILD)/test_edges
 
