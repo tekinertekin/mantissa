@@ -20,28 +20,40 @@ jobs:
             echo "== DTYPE=$d =="
             make DTYPE=$d test
           done
+      - name: SIMD loaders against the scalar reads
+        run: |
+          for d in 0 1 2 3 4 5 6; do
+            echo "== DTYPE=$d =="
+            make DTYPE=$d testsimd
+          done
       - name: Back-propagation gradient check
         run: make testbp
+      - name: Convolution, pooling and softmax gradient checks
+        run: make testconv
+      - name: Edge cases and thread pool
+        run: make testedge testpool
       # Exercise the -fPIC/-shared build here rather than discovering a broken
       # shared object at release time (release.yml is tag-gated).
       - name: Shared library build
         run: make lib
-      # Warnings can't fail the normal build, so recompile everything with the
-      # Makefile's exact flags plus -Werror to gate on a clean compile. Cover
-      # the three SIMD-dispatched float dtypes (f32/fp16/bf16) so each AVX2 /
-      # F16C code path is warning-gated -- the fp16 path in particular selects a
-      # different cpuid helper, and a build that leaves the other one unused
-      # must not trip -Wunused-function.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python binding tests
+        run: |
+          python -m pip install numpy
+          python python/test_binding.py
+          python python/test_conv_binding.py
+      # Warnings don't fail the normal build, so rebuild with -Werror. The three
+      # SIMD-dispatched float dtypes (f32/fp16/bf16) cover each AVX2 / F16C code
+      # path -- fp16 in particular selects a different cpuid helper, and a build
+      # that leaves the other one unused must not trip -Wunused-function.
       - name: Warnings check (-Werror)
         run: |
-          mkdir -p build
           for d in 0 1 2; do
-            cc -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
-               -Iinclude -DTK_DTYPE=$d -fvisibility=hidden -pthread -Werror \
-               -o build/test_dtypes_werror \
-               src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c \
-               tests/test_dtypes.c -lm -pthread
+            make EXTRA=-Werror BUILD=build/werror DTYPE=$d test
           done
+          make EXTRA=-Werror BUILD=build/werror testbp testconv testedge
       # AUTHORITATIVE x86 SIMD numbers. macOS-arm64 devs can only build the AVX2
       # /F16C kernels under Rosetta, which reports no AVX2/FMA/F16C (SSE4.2 max)
       # and so runs the scalar fallback -- these kernels genuinely execute only
@@ -63,30 +75,20 @@ jobs:
           { echo '## x86 GEMV/GEMM bench'; echo '```'; cat bench_out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   # AddressSanitizer + UndefinedBehaviorSanitizer so memory/UB bugs regress
-  # loudly. One storage format (DTYPE=2) plus the backprop check is enough.
-  # Flags mirror the Makefile exactly, -ffp-contract=fast included (the dropout
-  # test that was 1-ULP fragile under contraction now stores its expected
-  # values once instead of recomputing the expression).
+  # loudly. bf16 is the default format, tekin8 has the widest set of integer
+  # tricks, and fp4 is the one that packs two elements per byte.
   sanitizer:
     runs-on: ubuntu-latest
+    env:
+      SAN: -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g
     steps:
       - uses: actions/checkout@v4
-      - name: ASAN + UBSAN (forward, DTYPE=2)
+      - name: Forward (bf16, tekin8, fp4)
         run: |
-          mkdir -p build
-          cc -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
-             -Iinclude -DTK_DTYPE=2 -fvisibility=hidden -pthread \
-             -fsanitize=address,undefined -fno-omit-frame-pointer -g \
-             -o build/test_dtypes_san \
-             src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c \
-             tests/test_dtypes.c -lm -pthread
-          ./build/test_dtypes_san
-      - name: ASAN + UBSAN (back-propagation)
-        run: |
-          cc -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
-             -Iinclude -DTK_DTYPE=0 -pthread \
-             -fsanitize=address,undefined -fno-omit-frame-pointer -g \
-             -o build/test_backprop_san \
-             src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c \
-             tests/test_backprop.c -lm -pthread
-          ./build/test_backprop_san
+          for d in 2 4 6; do make EXTRA="$SAN" DTYPE=$d test; done
+      - name: Back-propagation
+        run: make EXTRA="$SAN" testbp
+      - name: Convolution, pooling and edge cases
+        run: make EXTRA="$SAN" testconv testedge
+      - name: Thread pool
+        run: make EXTRA="$SAN" testpool
