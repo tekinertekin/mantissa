@@ -110,13 +110,14 @@ def _library_path() -> str:
         if not Path(override).exists():
             raise FileNotFoundError(f"MANTISSA_LIB={override} does not exist")
         return override
-    # Otherwise prefer the library bundled inside the installed package (wheel),
-    # then fall back to a source-tree `make dist` / `make lib`.
-    for lib in (here / f"libmantissa.{ext}",
-                root / "dist" / f"libmantissa.{ext}",
-                root / "build" / f"libmantissa.{ext}"):
-        if lib.exists():
-            return str(lib)
+    # An installed package only has the bundled library. A source checkout can hold
+    # up to three (bundled by `pip install -e`, `make dist`, `make lib`), and an
+    # old one would lack functions this file binds, so take the newest build.
+    found = [lib for lib in (here / f"libmantissa.{ext}",
+                             root / "dist" / f"libmantissa.{ext}",
+                             root / "build" / f"libmantissa.{ext}") if lib.exists()]
+    if found:
+        return str(max(found, key=lambda lib: lib.stat().st_mtime))
     raise FileNotFoundError(
         f"libmantissa.{ext} not found (bundled, dist/, or build/). "
         f"Build it:  make dist   (or reinstall the wheel)"
