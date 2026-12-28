@@ -686,9 +686,11 @@ class Session:
         self._lmemo = {}   # sgd_update_list pointer-array memo
 
     @staticmethod
-    def _memo_get(memo, arr):
+    def _memo_get(memo, arr, n, name):
         hit = memo.get(id(arr))
         if hit is not None and hit[0]() is arr:
+            if arr.size != n:       # same array, but this call needs another length
+                raise ValueError(f"{name}: expected {n} values, got {arr.size}")
             return hit[1]
         return None
 
@@ -707,7 +709,7 @@ class Session:
         return p
 
     def _fp(self, arr, n: int, name: str):
-        p = self._memo_get(self._fmemo, arr)
+        p = self._memo_get(self._fmemo, arr, n, name)
         if p is not None:
             return p
         _bind_c_float(arr, n, name)           # validation (raises on misuse)
@@ -723,7 +725,7 @@ class Session:
                               ctypes.cast(arr.ctypes.data, _f32p))
 
     def _ip(self, arr, n: int, name: str):
-        p = self._memo_get(self._imemo, arr)
+        p = self._memo_get(self._imemo, arr, n, name)
         if p is not None:
             return p
         if not (_np is not None and isinstance(arr, _np.ndarray)

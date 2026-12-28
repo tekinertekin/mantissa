@@ -286,6 +286,24 @@ def test_session(tk):
            "Session wrong-size labels")
 
 
+def test_session_length_check(tk):
+    """A memo hit must still check the length: the pointer alone says nothing
+    about how far the C side may write."""
+    s = tk.session()
+    store = np.ones(64, np.float32)
+    W, dW = store[:8], np.ones(8, np.float32)
+    s.sgd_update(W, dW, 8, 0.5)
+    expect(ValueError, "W: expected 64 values, got 8",
+           lambda: s.sgd_update(W, dW, 64, 0.5), "session: longer n on a cached array")
+    check(np.all(store[8:] == 1.0), "session: nothing written past the cached array")
+    lab = np.zeros(2, np.int32)
+    L, dL = np.zeros((2, 3), np.float32), np.empty((2, 3), np.float32)
+    s.softmax_xent(L, lab, dL, 2, 3)
+    expect(ValueError, "labels: expected 1 values, got 2",
+           lambda: s.softmax_xent(L[:1], lab, dL[:1], 1, 3),
+           "session: cached int32 array with another n")
+
+
 def test_session_gc(tk):
     """Weakref-memo contract: the Session must not keep dead arrays alive nor
     grow unboundedly across fresh-array-per-call patterns. Regression guard
@@ -469,6 +487,7 @@ def main():
     test_trainer_margins(tk)
     test_order_paths(tk)
     test_session(tk)
+    test_session_length_check(tk)
     test_session_gc(tk)
     test_session_matches_unbound(tk)
     test_prepared(tk)
