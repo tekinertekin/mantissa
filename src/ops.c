@@ -504,6 +504,43 @@ static float tk__dot_blocked(const tk_scalar_t *restrict w, const uint8_t *restr
     return total;
 }
 
+typedef struct {
+    const tk_scalar_t *W, *x;
+    const uint8_t *ws, *xs;
+    const float *bias;
+    float *y;
+    int in_dim;
+    tk_activation_t act;
+} tk_blocked_ctx;
+
+/* Output rows [o0, o1); leftover rows as in gemv_range, except for fp4, where
+ * unpacking four rows costs more than one or two single-row dots. */
+static void blocked_worker(void *p, int o0, int o1, int worker) {
+    (void)worker;
+    const tk_blocked_ctx *c = (const tk_blocked_ctx *)p;
+    const int in = c->in_dim, nb = (in + TK_BLOCK - 1) / TK_BLOCK;
+    const size_t row = TK_PACKED_BYTES(in);       /* a row never starts mid-byte */
+    const int in4 = (o1 >= 4 && TK_ELEMS_PER_BYTE == 1) ? o1
+                                                        : o0 + (o1 - o0) / 4 * 4;
+    int o = o0;
+    for (; o < in4; o += 4) {
+        const int st = (o + 4 <= o1) ? o : o1 - 4;
+        float s[4];
+        tk__dot4_blocked(c->W + (size_t)st * row, in, c->ws + (size_t)st * nb, nb,
+                         c->x, c->xs, s);
+        for (int k = o - st; k < 4; k++) {
+            const float z = s[k] + (c->bias ? c->bias[st + k] : 0.0f);
+            c->y[st + k] = tk_act_scalar(z, c->act);
+        }
+    }
+    for (; o < o1; o++) {
+        float z = tk__dot_blocked(c->W + (size_t)o * row, c->ws + (size_t)o * nb,
+                                  c->x, c->xs, in);
+        if (c->bias) z += c->bias[o];
+        c->y[o] = tk_act_scalar(z, c->act);
+    }
+}
+
 void tk_linear_forward_blocked(const tk_scalar_t *restrict W,
                                const uint8_t *restrict W_scales,
                                const tk_scalar_t *restrict x,
@@ -512,24 +549,11 @@ void tk_linear_forward_blocked(const tk_scalar_t *restrict W,
                                float *restrict y,
                                int out_dim, int in_dim,
                                tk_activation_t act) {
-    int nb = (in_dim + TK_BLOCK - 1) / TK_BLOCK;
-    const size_t row = TK_PACKED_BYTES(in_dim);   /* a row never starts mid-byte */
-    int o = 0;
-    for (; o + 4 <= out_dim; o += 4) {
-        float s[4];
-        tk__dot4_blocked(W + (size_t)o * row, in_dim, W_scales + (size_t)o * nb, nb,
-                         x, x_scales, s);
-        for (int k = 0; k < 4; k++) {
-            float z = s[k] + (bias ? bias[o + k] : 0.0f);
-            y[o + k] = tk_act_scalar(z, act);
-        }
-    }
-    for (; o < out_dim; o++) {
-        float z = tk__dot_blocked(W + (size_t)o * row, W_scales + (size_t)o * nb,
-                                  x, x_scales, in_dim);
-        if (bias) z += bias[o];
-        y[o] = tk_act_scalar(z, act);
-    }
+    if (out_dim <= 0) return;
+    tk_blocked_ctx c = { W, x, W_scales, x_scales, bias, y, in_dim, act };
+    const int T = tk_threads_for((size_t)out_dim * in_dim, TK_MT_FULL_GEMV);
+    if (T > 1) tk_parallel_for_n(out_dim, 4, T, blocked_worker, &c);
+    else       blocked_worker(&c, 0, out_dim, 0);
 }
 
 void tk_quantize(const float *restrict src, tk_scalar_t *restrict dst, int n) {
