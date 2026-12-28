@@ -444,6 +444,19 @@ def test_prepared(tk):
 
 # -- CNN-method edge contracts ------------------------------------------------------
 
+def test_bce_logits(tk):
+    z = np.array([-40.0, -1.0, 0.0, 2.0, 40.0], np.float32)
+    t = np.array([1.0, 0.0, 1.0, 1.0, 0.0], np.float32)
+    zd = z.astype(np.float64)
+    loss = np.mean(np.logaddexp(0.0, zd) - t * zd)
+    grad = (1.0 / (1.0 + np.exp(-zd)) - t) / len(z)
+    for name, api in (("Mantissa", tk), ("Session", tk.session())):
+        dz = np.empty_like(z)
+        got = api.bce_logits(z, t, dz, len(z))
+        check(abs(got - loss) < 1e-5 and np.allclose(dz, grad, atol=1e-7),
+              f"{name}.bce_logits matches float64, large logits included")
+
+
 def test_prepared_is_a_snapshot(tk):
     rng = np.random.default_rng(11)
     W, b = (rng.standard_normal(n).astype(np.float32) for n in (6 * 40, 6))
@@ -539,6 +552,7 @@ def main():
     test_session_gc(tk)
     test_session_matches_unbound(tk)
     test_prepared(tk)
+    test_bce_logits(tk)
     test_prepared_is_a_snapshot(tk)
     test_cnn_edges(tk)
     print("FAILED" if failures else "ALL PASSED")

@@ -39,7 +39,7 @@ shapes that the downstream packages actually train.
 
 **New**
 
-- `tk_bce_logits`: sigmoid and binary cross-entropy in one step, with a usable
+- `tk_bce_logits` (`bce_logits` in Python): sigmoid and binary cross-entropy in one step, with a usable
   gradient at any logit.
 - `tk_maxpool2d_f32` takes `argmax = NULL` for inference.
 - `make EXTRA=...` passes flags to any target; `make testpool`.

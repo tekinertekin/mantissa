@@ -261,6 +261,8 @@ class Mantissa:
             _f32p, _f32p, _f32p,                  # dW, db, dX
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # n, out_dim, in_dim, act
         ]
+        self._lib.tk_bce_logits.restype = ctypes.c_float
+        self._lib.tk_bce_logits.argtypes = [_f32p, _f32p, _f32p, ctypes.c_int]
         self._lib.tk_softmax_xent_f32.restype = ctypes.c_float
         self._lib.tk_softmax_xent_f32.argtypes = [
             _f32p, _i32p, _f32p,                  # logits, labels, dlogits
@@ -591,6 +593,18 @@ class Mantissa:
             d_wb()
         return float(loss)
 
+    def bce_logits(self, Z, T, dZ, n: int) -> float:
+        """Fused sigmoid + binary cross-entropy over n values, stable at any
+        logit: writes dZ = (sigmoid(Z) - T)/n and returns the mean loss. dZ is
+        already past the activation, so the layer that made Z is an IDENTITY."""
+        Zc, _ = _as_c_float(Z, n, "Z")
+        Tc, _ = _as_c_float(T, n, "T")
+        dc, d_wb = _as_c_float(dZ, n, "dZ")
+        loss = self._lib.tk_bce_logits(Zc, Tc, dc, n)
+        if d_wb:
+            d_wb()
+        return float(loss)
+
     def sgd_update(self, W, dW, n: int, lr: float):
         """Plain float32 SGD: W -= lr * dW over n elements, in place (the
         narrow-storage counterpart is tk_sgd_step; the CNN family trains
@@ -832,6 +846,10 @@ class Session:
         if math.isnan(loss):
             _check_range(labels, classes, "labels")
         return float(loss)
+
+    def bce_logits(self, Z, T, dZ, n) -> float:
+        return float(self._lib.tk_bce_logits(
+            self._fp(Z, n, "Z"), self._fp(T, n, "T"), self._fp(dZ, n, "dZ"), n))
 
     def sgd_update(self, W, dW, n, lr):
         self._lib.tk_sgd_update_f32(self._fp(W, n, "W"),
