@@ -395,6 +395,59 @@ static void test_edge_bitpatterns(void) {
              "(zero, signed zero, min/max subnormal, subnormal/normal boundary)");
 }
 
+/* The 8-bit and 4-bit formats are small enough to sweep whole, so no pattern
+ * can be unreachable from the write path. tekin8's top binade (256..448) was:
+ * the encoder saturated from 248 up, and the edge list above stopped at 240. */
+static void test_all_narrow_patterns(void) {
+    printf("\nevery 8-bit and 4-bit pattern round-trips:\n");
+    int bad8 = 0, bade = 0, bad4 = 0;
+    for (int p = 0; p < 256; p++) {
+        if (tk_float_to_f8(tk_f8_to_float((tk_f8_t)p)) != p) bad8++;
+        const float e = tk_e5m2_to_float((tk_e5m2_t)p);
+        if (!isnan(e) && tk_float_to_e5m2(e) != p) bade++;
+    }
+    for (int p = 0; p < 16; p++)
+        if (tk_float_to_fp4(tk_fp4_to_float((tk_fp4_t)p)) != p) bad4++;
+    check_ok(bad8 == 0, "tekin8: %d of 256 patterns unreachable", bad8);
+    check_ok(bade == 0, "e5m2: %d non-NaN patterns unreachable", bade);
+    check_ok(bad4 == 0, "fp4: %d of 16 patterns unreachable", bad4);
+    check_ok(tk_f8_to_float(tk_float_to_f8(255.0f)) == 256.0f
+          && tk_f8_to_float(tk_float_to_f8(463.9f)) == 448.0f
+          && tk_f8_to_float(tk_float_to_f8(464.0f)) == 480.0f,
+             "tekin8 saturates at 464, the midpoint below 480");
+}
+
+/* The blocked path scales every block's peak towards TK_MAX_MAG, so it lives in
+ * the top binades that ordinary weights never reach. Compare it with float32. */
+static void test_blocked_accuracy(void) {
+    printf("\nblock-scaled forward vs float32:\n");
+    enum { O = 6, I = 128, NB = (I + TK_BLOCK - 1) / TK_BLOCK };
+    static float W[O * I], x[I]; float y[O];
+    static tk_scalar_t Wq[O * I], xq[I]; uint8_t ws[O * NB], xs[NB];
+    tk_rng r = tk_rng_seed(0x5EED5EED5EEDull);
+    for (int i = 0; i < O * I; i++) W[i] = (tk_rng_f01(&r) - 0.5f) * 0.2f;
+    for (int i = 0; i < I; i++)     x[i] = tk_rng_f01(&r) - 0.5f;
+    for (int o = 0; o < O; o++)
+        tk_quantize_blocked(W + o * I, Wq + (size_t)o * TK_PACKED_BYTES(I),
+                            ws + o * NB, I);
+    tk_quantize_blocked(x, xq, xs, I);
+    tk_linear_forward_blocked(Wq, ws, xq, xs, NULL, y, O, I, TK_ACT_IDENTITY);
+    double err = 0, mag = 0;                /* against |w||x|, not a cancelling sum */
+    for (int o = 0; o < O; o++) {
+        double ref = 0, nw = 0, nx = 0;
+        for (int i = 0; i < I; i++) {
+            ref += (double)W[o * I + i] * x[i];
+            nw  += (double)W[o * I + i] * W[o * I + i];
+            nx  += (double)x[i] * x[i];
+        }
+        err += (y[o] - ref) * (y[o] - ref); mag += nw * nx;
+    }
+    const double rel = sqrt(err / mag);
+    const double tol = TK_MANT_BITS >= 7 ? 1e-3 : TK_MANT_BITS >= 3 ? 1e-2
+                     : TK_MANT_BITS == 2 ? 2e-2 : 5e-2;
+    check_ok(rel < tol, "%s error %.2e of |w||x| (limit %.0e)", tk_dtype_name(), rel, tol);
+}
+
 /* NaN is intentionally NOT canonical: the encoders force a fixed quiet-NaN
  * pattern regardless of the input payload, so a signaling NaN gets quieted
  * rather than round-tripping bit-exact. */
@@ -624,6 +677,8 @@ int main(void) {
     test_sr_unbiased();
     test_sr_unbiased_subnormal();
     test_edge_bitpatterns();
+    test_all_narrow_patterns();
+    test_blocked_accuracy();
     test_nan_canonicalization();
     test_tie_breaking();
     test_quantize();

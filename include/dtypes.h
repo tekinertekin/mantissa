@@ -169,8 +169,9 @@ static inline float tk_fp4_to_float(tk_fp4_t v) {
  * dtypes.c's exported symbol forwards to it, so the inlined and exported forms
  * are the same code.
  *
- * Both are bit-identical to the libm originals over all 2^32 float patterns
- * (verified exhaustively against the pre-change functions, comparing returned
+ * fp16 is bit-identical to its libm original over all 2^32 float patterns, and
+ * tekin8 is below 248; from there up the original saturated a binade early and
+ * the inline form now rounds correctly up to 464 (verified exhaustively against the pre-change functions, comparing returned
  * patterns so signed zero and NaN payloads count). Two facts make that
  * reproducible rather than lucky: frexpf's m-1 and the following power-of-two
  * scale are exact, so lroundf sees an exact value and its round-half-AWAY-from-
@@ -203,10 +204,10 @@ static inline tk_f8_t tk__f8_from_float(float f) {
     const uint32_t x = tk__f2u(f);
     const uint32_t s = (x >> 24) & 0x80u;
     const uint32_t a = x & 0x7FFFFFFFu;
-    if (a >= 0x43800000u) return (tk_f8_t)(s | 0x7Fu);   /* >= 2^8, inf, nan */
+    if (a >= 0x43E80000u) return (tk_f8_t)(s | 0x7Fu);   /* >= 464 rounds to 480; inf, nan */
     if (a >= 0x3C800000u) {                              /* |f| >= 2^-6 */
         const uint32_t r = (a + 0x80000u) >> 20;         /* round, carry included */
-        return (tk_f8_t)(r >= (135u << 3) ? (s | 0x7Fu) : (s | (r - 960u)));
+        return (tk_f8_t)(s | (r - 960u));                /* r tops out at 0x7E here */
     }
     const uint32_t sh = 141u - (a >> 23);                /* subnormal: |f|*2^9 */
     if ((a >> 23) == 0u || sh > 25u) return (tk_f8_t)s;
