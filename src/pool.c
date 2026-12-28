@@ -57,13 +57,34 @@ static void *worker(void *arg) {
 }
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+
+/* Threads do not survive fork(), so a child would wait on workers it does not
+ * have (Python's multiprocessing forks by default on older Linux Pythons).
+ * Fork between jobs, then let the child build its own pool on first use. */
+static void fork_prepare(void) {
+    pthread_mutex_lock(&g_dispatch);
+    pthread_mutex_lock(&g_lock);
+}
+static void fork_parent(void) {
+    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&g_dispatch);
+}
+static void fork_child(void) {
+    static const pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_mutex_init(&g_lock, NULL);
+    pthread_mutex_init(&g_dispatch, NULL);
+    pthread_cond_init(&g_work, NULL);
+    pthread_cond_init(&g_done, NULL);
+    g_workers = 0; g_pending = 0; g_gen = 0;
+    g_once = once;
+}
+
 static void pool_create(void) {
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
     const char *env = getenv("MANTISSA_THREADS");
     int want = env ? atoi(env) : (int)cores;
     if (want < 1) want = 1;
     if (want > TK_MAX_THREADS) want = TK_MAX_THREADS;
-    g_workers = want - 1;                            /* the calling thread is one worker */
 
     /* Workers only run row kernels (shallow frames, no VLAs), so cap their
      * stacks at 512 KiB — the macOS default, but 16x below glibc's
@@ -77,9 +98,21 @@ static void pool_create(void) {
         if (smin > 0 && (size_t)smin > stack) stack = (size_t)smin;
         pthread_attr_setstacksize(&attr, stack);
     }
-    for (int i = 0; i < g_workers; i++)
-        pthread_create(&g_threads[i], &attr, worker, (void *)(long)i);
+    /* Count the threads that actually start: a worker that never existed would
+     * leave the first parallel call waiting for it forever. Holding g_lock keeps
+     * early starters from reading g_workers before it is final. */
+    pthread_mutex_lock(&g_lock);
+    g_workers = 0;
+    while (g_workers < want - 1
+           && pthread_create(&g_threads[g_workers], &attr, worker,
+                             (void *)(long)g_workers) == 0)
+        g_workers++;
+    pthread_mutex_unlock(&g_lock);
     pthread_attr_destroy(&attr);
+
+    /* Children inherit the handlers; registering again would lock twice. */
+    static int hooked = 0;
+    if (!hooked) { hooked = 1; pthread_atfork(fork_prepare, fork_parent, fork_child); }
 }
 static void pool_init(void) { pthread_once(&g_once, pool_create); }
 

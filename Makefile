@@ -37,7 +37,7 @@ else
     LIBEXT := so
 endif
 
-.PHONY: test testbp testconv testedge testsimd lib dist example mlp train evolve bench benchbp benchconv vecreport clean
+.PHONY: test testbp testconv testedge testsimd testpool lib dist example mlp train evolve bench benchbp benchconv vecreport clean
 
 test: $(SRC) tests/test_dtypes.c
 	@mkdir -p $(BUILD)
@@ -117,6 +117,14 @@ testedge: $(SRC) tests/test_edges.c
 	      -Iinclude -Isrc -DTK_DTYPE=0 -o $(BUILD)/test_edges $^ $(LDFLAGS)
 	@MANTISSA_THREADS=1 ./$(BUILD)/test_edges
 	@./$(BUILD)/test_edges
+
+# Thread pool on its own. pthread_create is routed through a wrapper in the test
+# so it can refuse to start threads.
+testpool: src/pool.c tests/test_pool.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -Dpthread_create=tk_test_pthread_create -c -o $(BUILD)/pool_test.o src/pool.c
+	$(CC) $(CFLAGS) -Isrc -o $(BUILD)/test_pool tests/test_pool.c $(BUILD)/pool_test.o $(LDFLAGS)
+	@MANTISSA_THREADS=8 ./$(BUILD)/test_pool
 
 bench: $(SRC) bench/benchmark.c
 	@mkdir -p $(BUILD)
