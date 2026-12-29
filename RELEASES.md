@@ -6,7 +6,7 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 
 ---
 
-## v0.2.12 — unreleased
+## v0.2.12 — 2026-12-29  (tag `v0.2.12`)
 
 Bug fixes, some of them old, and a round of speed work on the small and mid-sized
 shapes that the downstream packages actually train.
