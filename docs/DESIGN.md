@@ -299,6 +299,53 @@ gathering above: 0.55 (32×120×400), 0.59 (64×256×784), 0.60 (32×128×3136),
 (32×200×300), 0.79 (32×1024×4096). Six pieces per thread instead of two made the
 largest one 34% slower.
 
+### The dense head on the matrix unit (SME2)
+
+Since the M4, Apple's matrix unit can be programmed directly through Arm's Scalable
+Matrix Extension; before, only Accelerate could reach it. `FMOPA` adds the outer
+product of two 16-float vectors to a 16×16 tile of accumulators. One unit serves the
+four performance cores and one thread can fill it
+([m4-sme-exploration](https://github.com/tzakharko/m4-sme-exploration), which puts
+it at 2 TFLOPS), so `src/sme.c` runs on the calling thread and wakes nobody.
+
+A dense layer is three matrix products, and each is a sum of outer products over
+rows. `dW = dZ^T X` needs no rearranging at all: a step is one row of each. `dX`
+needs `dZ` transposed, the forward pass needs both `X` and `W`; the tiles do that as
+well, written by rows and read by columns. Four tiles are used as one 32×32 block.
+
+Time against the NEON kernels, M4, batch 32, relu, paired medians:
+
+| out×in | forward, 1 thread | 10 threads | backward, 1 thread | 10 threads |
+|---|:-:|:-:|:-:|:-:|
+| 64×784 | 0.18 | 0.31 | 0.13 | 0.27 |
+| 256×320 | 0.13 | 0.30 | 0.10 | 0.29 |
+
+A single product `dW` of 2048×256×320 runs at 1.96 TFLOPS, level with Accelerate's
+`sgemm`. In training: higgsml 0.41, mnist_flat 0.60, LeNet-5 0.92, a character RNN
+0.64 (0.39 with the vectorized tanh below).
+
+What decided the details:
+
+- **Scratch is aligned to 128 bytes.** With the 16 bytes that malloc and the stack
+  give, the forward pass took three times as long.
+- **Small layers stay on NEON.** The operands have to reach the unit through the
+  shared L2 cache. The first thresholds came from calling one kernel in a loop, where
+  the data stays on the unit's side, and were too low: with other work in between,
+  32×10×84 was slower. Measured that way both directions break even at 2^14 to 2^15
+  multiplications, and later for a forward pass with fewer than 16 outputs, which
+  leaves most of a tile empty.
+- **Entering streaming mode once per call instead of once per panel** changed nothing.
+- **Threads.** A second thread on the same cluster would share the same unit.
+
+`dW` and `dX` came out bit-equal to NEON in a direct comparison without zero
+gradients, the forward pass within 1e-6. One difference remains: NEON skips a sample
+whose gradient is exactly zero, the unit multiplies it, so an infinite input there
+now gives nan. `MANTISSA_SME=0` selects the NEON kernels. SME is compiled in on Apple
+only: other processors with SME have not been tested.
+
+Convolution still runs on NEON. Its time goes into laying out patches as much as into
+the product, so it needs its own design and its own measurement.
+
 ### The conv path: the batch is one GEMM
 
 The first conv implementation was per-sample: im2col one sample's patch
@@ -472,6 +519,24 @@ is opaque to the vectorizer and pays call overhead each iteration. So
 `tk_activate` uses the `switch`, and `tk_act_resolve()` (the pointer table) is
 kept only for genuinely pluggable dispatch (e.g. a caller-supplied activation).
 A dispatch mechanism is only "faster" if you measure it in the loop it runs in.
+
+### Our own exp and tanh
+
+`tanhf` and `expf` are library calls, and a loop around a call does not vectorize: 3 ns
+per element. Once the matrix product was fast, tanh was over a third of a recurrent
+network's training time. `activations.h` now computes both the textbook way: split
+off a power of two, take a degree-7 polynomial for `e^r - 1` on what is left, and for
+tanh use `(e^2x - 1) / (e^2x + 1)`, which keeps its digits near zero. The compiler
+vectorizes it on any target: 0.4 ns per element on an M4.
+
+Accuracy against float64, over every third float: tanh within 2.4 ulp (`tanhf`: 0.8),
+sigmoid within 2.5 ulp, the same as with `expf`. `make testedge` checks a sample of
+them. Results of networks with tanh, sigmoid, gelu or a softmax change in the last
+digits.
+
+Inlined into the scalar loops of the dense backward pass, the new arithmetic made
+*relu* layers 25-35% slower, by taking registers. The curved slopes are therefore a
+separate function there.
 
 ### Reading the vectorizer report
 

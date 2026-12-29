@@ -17,7 +17,8 @@ design: on a dense layer the budget is memory bandwidth, so halving the stored
 size of a weight is worth nearly as much as halving the runtime.
 
 It is dependency-free C11 with hand-written NEON and runtime-dispatched AVX2
-kernels in one portable binary, a thread pool, and a `ctypes` Python layer. It
+kernels in one portable binary, a thread pool, and a `ctypes` Python layer. On an
+Apple M4 or later, batched float32 dense layers use the matrix unit (Arm SME2). It
 runs on the **CPU** today.
 
 **Roadmap** (not yet implemented): a GPU backend, and the sequence models the
@@ -232,7 +233,9 @@ sit close enough that their order swaps between runs.
 The forward pass is register-blocked (4 output rows share each `x` load and run
 4 independent FMA chains), with explicit SIMD FMA kernels — **NEON** on arm64,
 **AVX2** on x86-64 (runtime-dispatched via `__builtin_cpu_supports`, scalar
-fallback on older CPUs). **bfloat16 leads on both axes**: it moves half the bytes
+fallback on older CPUs). The float32 dense layers that the CNN and MLP packages train
+with go to the **SME2** matrix unit where there is one: 0.41 of the time for a
+higgs-sized network ([DESIGN.md](docs/DESIGN.md)). **bfloat16 leads on both axes**: it moves half the bytes
 of float32 for the same FMAs.
 
 The one-byte formats are still conversion-bound rather than bandwidth-bound, but

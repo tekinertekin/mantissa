@@ -56,15 +56,30 @@ shapes that the downstream packages actually train.
 - `tk_maxpool2d_f32` takes `argmax = NULL` for inference.
 - `make EXTRA=...` passes flags to any target; `make testpool`.
 
+**The matrix unit of the M4** (Arm SME2)
+
+- Batched float32 dense layers above a certain size run on it: 3 to 10 times faster
+  than the NEON kernels, on one thread. Nothing to configure; other machines and small
+  layers use the NEON or AVX2 kernels as before. `MANTISSA_SME=0` turns it off.
+- `tanh`, `sigmoid`, `gelu` and the softmax use an exp and tanh of our own that
+  vectorize, 7 times faster and within 2.5 ulp. Results move in the last digits.
+
+| training, time relative to the previous commit | |
+|---|:-:|
+| higgsml, 30→300→200→100→2 | **0.41** |
+| mnist_flat, 784→64→32→10 | **0.60** |
+| character RNN, 256 units | **0.39** |
+| LeNet-5 | **0.92** |
+
 **Speed** (M4, time relative to v0.2.11; paired medians)
 
 | | 1 thread | 10 threads |
 |---|:-:|:-:|
-| dense forward, batch 32, 64×784 | **0.69** | **0.24** |
+| dense forward, batch 32, 64×784 | **0.13** | **0.09** |
 | dense forward, batch 32, 10×64 | **0.70** | **0.70** |
-| dense forward, batch 1024, 200×300 | **0.84** | **0.77** |
-| dense backward, batch 32, 300×28 | **0.88** | **0.52** |
-| dense backward, batch 32, 200×300 | **0.65** | **0.43** |
+| dense forward, batch 1024, 200×300 | **0.07** | **0.32** |
+| dense backward, batch 32, 300×28 | **0.21** | **0.17** |
+| dense backward, batch 32, 200×300 | **0.09** | **0.16** |
 | conv forward, LeNet C1 | **0.47** | **0.48** |
 | conv forward, 32→32 at 28×28 | 1.02 | **0.72** |
 | conv forward, 16→1 at 28×28 | **0.27** | **0.26** |
