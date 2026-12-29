@@ -683,17 +683,19 @@ static void test_conv_wide_dk(void) {
 
 /* Stride 1 over every width from 5 to 24 at padding 0 to 3: the last columns of
  * a row can form a packed run shorter than the padding. */
-static void test_conv_pad_width_sweep(void) {
-    enum { N = 2, IC = 2, OC = 3, H = 7, WMAX = 24, KMAX = 5 };
-    float X[N * IC * H * WMAX], W[OC * IC * KMAX * KMAX], dK[OC * IC * KMAX * KMAX], db[OC];
-    float dX[N * IC * H * WMAX];
+static void test_conv_pad_width_sweep(int N, int IC, int OC) {
+    enum { H = 7, WMAX = 24, KMAX = 5 };
+    const size_t xmax = (size_t)N * IC * H * WMAX, kmax = (size_t)OC * IC * KMAX * KMAX;
+    float *X = malloc(xmax * 4), *dX = malloc(xmax * 4), db[8];
+    float *W = malloc(kmax * 4), *dK = malloc(kmax * 4);
+    if (!X || !dX || !W || !dK || OC > 8) { check_ok(0, "pad sweep: alloc failed"); return; }
     tk_rng rng = tk_rng_seed(97);
-    fill_rand(X, sizeof X / sizeof *X, &rng, 1.0f);
-    fill_rand(W, sizeof W / sizeof *W, &rng, 1.0f);
+    fill_rand(X, xmax, &rng, 1.0f);
+    fill_rand(W, kmax, &rng, 1.0f);
     int bad = 0, shapes = 0;
     for (int k = 1; k <= KMAX; k += 2) for (int pad = 0; pad <= 3; pad++) for (int w = 5; w <= WMAX; w++) {
         const int oh = tk_conv2d_out_dim(H, k, 1, pad), ow = tk_conv2d_out_dim(w, k, 1, pad);
-        const size_t ysz = (size_t)N * OC * oh * ow, ksz = OC * IC * k * k, xsz = N * IC * H * w;
+        const size_t ysz = (size_t)N * OC * oh * ow, ksz = (size_t)OC * IC * k * k, xsz = (size_t)N * IC * H * w;
         float *Y = malloc(ysz * 4), *Z = malloc(ysz * 4), *G = malloc(ysz * 4);
         double *rY = calloc(ysz, 8), *rK = calloc(ksz, 8), *rX = calloc(xsz, 8);
         if (!Y || !Z || !G || !rY || !rK || !rX) { check_ok(0, "pad sweep: alloc failed"); return; }
@@ -719,7 +721,9 @@ static void test_conv_pad_width_sweep(void) {
         bad += wrong != 0; shapes++;
         free(Y); free(Z); free(G); free(rY); free(rK); free(rX);
     }
-    check_ok(bad == 0, "conv, pad 0-3 at widths 5-24: %d of %d shapes wrong", bad, shapes);
+    free(X); free(dX); free(W); free(dK);
+    check_ok(bad == 0, "conv %dx%d->%d, pad 0-3 at widths 5-24: %d of %d shapes wrong",
+             N, IC, OC, bad, shapes);
 }
 
 int main(void) {
@@ -762,7 +766,10 @@ int main(void) {
     test_maxpool_reference();
     test_sgd_threaded();
     test_conv_wide_dk();
-    test_conv_pad_width_sweep();
+    test_conv_pad_width_sweep(2, 2, 3);
+    test_conv_pad_width_sweep(40, 3, 3);          /* threaded: groups of samples */
+    test_conv_pad_width_sweep(2, 2, 1);           /* one output channel */
+    test_conv_pad_width_sweep(40, 3, 1);
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }

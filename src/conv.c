@@ -181,6 +181,43 @@ static float tk__dot1_f32(const float *restrict w, const float *restrict x,
     return s;
 }
 
+/* t + a*b with the rounding pinned: fused where the target has the instruction.
+ * Left to the compiler, the vector body fused and the scalar tail did not. */
+#if defined(__aarch64__)
+#define TK__MADD(t, a, b) __builtin_fmaf((a), (b), (t))
+#else
+#define TK__MADD(t, a, b) ((t) + (a) * (b))
+#endif
+
+enum { TK_AXPY_RUN = 64 };       /* terms callers gather before applying them */
+
+/* d[i] += sum_k g[k] * v[k][i] over m terms, four at a time. The updates are
+ * chained in order, so the bits are those of m separate passes, but d is loaded
+ * and stored once per four. Callers leave out terms with g = 0: a relu layer
+ * zeroes about half of them, and 0 * inf would turn d into nan. */
+static void axpy_terms(float *restrict d, const float *const *v, const float *g,
+                       int m, int n) {
+    int k = 0;
+    for (; k + 4 <= m; k += 4) {
+        const float *restrict a = v[k],     *restrict b = v[k + 1],
+                    *restrict c = v[k + 2], *restrict e = v[k + 3];
+        const float g0 = g[k], g1 = g[k + 1], g2 = g[k + 2], g3 = g[k + 3];
+        for (int i = 0; i < n; i++) {
+            float t = d[i];
+            t = TK__MADD(t, g0, a[i]);
+            t = TK__MADD(t, g1, b[i]);
+            t = TK__MADD(t, g2, c[i]);
+            t = TK__MADD(t, g3, e[i]);
+            d[i] = t;
+        }
+    }
+    for (; k < m; k++) {
+        const float *restrict vk = v[k];
+        const float gk = g[k];
+        for (int i = 0; i < n; i++) d[i] = TK__MADD(d[i], gk, vk[i]);
+    }
+}
+
 /* One sample's forward GEMM: Z/Y rows are out_c x npatch, 4 filter rows per
  * sweep so every patch load is shared (register blocking, see tk__dot4_f32). */
 static void conv_gemm(const float *restrict K, const float *restrict cols,
@@ -1055,16 +1092,151 @@ static void convb_dx_worker(void *pv, int s0, int s1, int worker) {
     }
 }
 
+/* --- a single output channel ----------------------------------------------
+ * A tile is MR channels tall, so here most of it would be empty, and laying the
+ * patches out for it costs more than the convolution. Nothing is packed instead:
+ * every tap adds a scaled, shifted input row to an output row. Taps are applied
+ * in the order of the GEMM, so forward gives the same bits. Stride 1 only. */
+static int single_output(const tk_conv_geom *g) {
+    return g->out_c == 1 && g->stride == 1;
+}
+
+typedef struct { const float *row; int shift; float w; } tk_tap;
+
+/* d[i] += sum_t w * row[i + shift] over the taps whose pixel is inside [0, len). */
+static void add_taps(float *restrict d, int n, const tk_tap *taps, int m, int len) {
+    int lo = 0, hi = n;                           /* where every tap is inside */
+    for (int t = 0; t < m; t++) {
+        if (-taps[t].shift > lo) lo = -taps[t].shift;
+        if (len - taps[t].shift < hi) hi = len - taps[t].shift;
+    }
+    if (hi < lo) hi = lo;
+    for (int t = 0; t < m; t++) {                 /* the two ends, tap by tap */
+        const int shift = taps[t].shift;
+        const int last = len - shift < n ? len - shift : n;
+        for (int i = shift < 0 ? -shift : 0; i < lo && i < last; i++)
+            d[i] = TK__MADD(d[i], taps[t].w, taps[t].row[i + shift]);
+        for (int i = hi > -shift ? hi : -shift; i < last; i++)
+            d[i] = TK__MADD(d[i], taps[t].w, taps[t].row[i + shift]);
+    }
+    if (hi == lo) return;
+    for (int t = 0; t < m; t += TK_AXPY_RUN) {
+        const float *v[TK_AXPY_RUN];
+        float g[TK_AXPY_RUN];
+        const int k = m - t < TK_AXPY_RUN ? m - t : TK_AXPY_RUN;
+        for (int j = 0; j < k; j++) {
+            v[j] = taps[t + j].row + lo + taps[t + j].shift;
+            g[j] = taps[t + j].w;
+        }
+        axpy_terms(d + lo, v, g, k, hi - lo);
+    }
+}
+
+typedef struct {
+    const float *X, *K, *bias;
+    float *Z, *Y;
+    tk_tap *taps;                /* kdim per worker */
+    tk_conv_geom g;
+    tk_activation_t act;
+} tk_conv_single_ctx;
+
+static void conv_single_fwd_worker(void *pv, int s0, int s1, int worker) {
+    const tk_conv_single_ctx *c = (const tk_conv_single_ctx *)pv;
+    const tk_conv_geom *g = &c->g;
+    tk_tap *taps = c->taps + (size_t)worker * g->kdim;
+    for (int s = s0; s < s1; s++)
+        for (int oy = 0; oy < g->oh; oy++) {
+            const size_t at = (size_t)s * g->out_sz + (size_t)oy * g->ow;
+            const float *k = c->K;
+            int m = 0;
+            for (int ic = 0; ic < g->in_c; ic++)
+                for (int ky = 0; ky < g->kh; ky++, k += g->kw) {
+                    const int iy = oy + ky - g->pad;
+                    if (iy < 0 || iy >= g->in_h) continue;
+                    const float *row = c->X + (size_t)s * g->in_sz
+                                     + ((size_t)ic * g->in_h + iy) * g->in_w;
+                    for (int kx = 0; kx < g->kw; kx++)
+                        taps[m++] = (tk_tap){ row, kx - g->pad, k[kx] };
+                }
+            float *restrict y = c->Y + at;
+            memset(y, 0, (size_t)g->ow * sizeof(float));
+            add_taps(y, g->ow, taps, m, g->in_w);
+            const float b = c->bias ? c->bias[0] : 0.0f;
+            for (int i = 0; i < g->ow; i++) y[i] += b;
+            if (c->Z) memcpy(c->Z + at, y, (size_t)g->ow * sizeof(float));
+            if (c->act == TK_ACT_RELU)
+                for (int i = 0; i < g->ow; i++) y[i] = tk__relu(y[i]);
+            else if (c->act != TK_ACT_IDENTITY)
+                for (int i = 0; i < g->ow; i++) y[i] = tk_act_scalar(y[i], c->act);
+        }
+}
+
+/* Returns 0 if scratch allocation failed. */
+static int conv_fwd_single(const float *X, const float *K, const float *bias,
+                           float *Z, float *Y, const tk_conv_geom *g,
+                           tk_activation_t act, int T) {
+    tk_tap *taps = malloc((size_t)T * g->kdim * sizeof *taps);
+    if (!taps) return 0;
+    tk_conv_single_ctx c = { X, K, bias, Z, Y, taps, *g, act };
+    tk_parallel_for_shared(g->n, 1, T, conv_single_fwd_worker, &c);
+    free(taps);
+    return 1;
+}
+
+/* dK += dZ . X^T for g->n samples: a dot product per tap and pair of rows. */
+static void conv_single_dk(const float *X, const float *dZ, float *dK,
+                           const tk_conv_geom *g) {
+    for (int k = 0; k < g->kdim; k++) {
+        const int kx = k % g->kw, ky = k / g->kw % g->kh, ic = k / (g->kw * g->kh);
+        const int shift = kx - g->pad;
+        const int lo = shift < 0 ? -shift : 0;
+        const int hi = g->in_w - shift < g->ow ? g->in_w - shift : g->ow;
+        if (hi <= lo) continue;
+        for (int s = 0; s < g->n; s++) {
+            const float *x = X + (size_t)s * g->in_sz + (size_t)ic * g->in_h * g->in_w;
+            const float *dz = dZ + (size_t)s * g->out_sz;
+            for (int oy = 0; oy < g->oh; oy++) {
+                const int iy = oy + ky - g->pad;
+                if (iy < 0 || iy >= g->in_h) continue;
+                dK[k] += tk__dot1_f32(dz + (size_t)oy * g->ow + lo,
+                                      x + (size_t)iy * g->in_w + lo + shift, hi - lo);
+            }
+        }
+    }
+}
+
+/* dX for g->n samples: the forward pass with rows and taps mirrored. */
+static void conv_single_dx(const float *K, const float *dZ, float *dX,
+                           const tk_conv_geom *g, tk_tap *taps) {
+    for (int s = 0; s < g->n; s++)
+        for (int p = 0; p < g->in_c * g->in_h; p++) {     /* input rows */
+            const int ic = p / g->in_h, iy = p % g->in_h;
+            const float *k = K + (size_t)ic * g->kh * g->kw;
+            int m = 0;
+            for (int ky = 0; ky < g->kh; ky++, k += g->kw) {
+                const int oy = iy - ky + g->pad;
+                if (oy < 0 || oy >= g->oh) continue;
+                const float *row = dZ + (size_t)s * g->out_sz + (size_t)oy * g->ow;
+                for (int kx = 0; kx < g->kw; kx++)
+                    taps[m++] = (tk_tap){ row, g->pad - kx, k[kx] };
+            }
+            float *dx = dX + (size_t)s * g->in_sz + (size_t)p * g->in_w;
+            memset(dx, 0, (size_t)g->in_w * sizeof(float));
+            add_taps(dx, g->in_w, taps, m, g->ow);
+        }
+}
+
 /* The batch is cut into this many groups of samples. dK is summed per group and
  * then over groups in order, so its bits depend on the batch but not on which
  * thread took which group, or on how many threads there are. */
 enum { TK_CONV_GROUPS = 16, TK_CONV_GROUPS_MIN_N = 8 };
 
 typedef struct {
-    const float *X, *Z, *dY, *Kt;
+    const float *X, *K, *Z, *dY, *Kt;
     float *dK, *dX;
     float *dKs, *dbs;            /* dK of groups 1.., db of every group */
     float *dZ, *Ap, *Bp, *B3;    /* scratch, one slice per worker */
+    tk_tap *taps;                /* the same, for a single output only */
     tk_conv_geom g;
     int group, mpad;             /* samples per group, out_c rounded up to MR */
     tk_activation_t act;
@@ -1088,6 +1260,13 @@ static void convb_group_worker(void *pv, int s0, int s1, int worker) {
     convb_dz_worker(&dz, 0, g.n, 0);
 
     memset(dK, 0, ksz * sizeof(float));
+    if (c->taps) {
+        conv_single_dk(c->X + in, dZ, dK, &g);
+        if (c->dX)
+            conv_single_dx(c->K, dZ, c->dX + in, &g,
+                        c->taps + w * g.kh * g.kw);
+        return;
+    }
     const int nchunks = (int)((g.ncols + TK_CONV_JC - 1) / TK_CONV_JC);
     tk_convb_dk_ctx dk = { c->X + in, dZ, dK, NULL,
                            c->Ap + w * c->mpad * TK_CONV_JC,
@@ -1115,6 +1294,9 @@ static int conv_bwd_groups(const float *X, const float *K, const float *Z,
     float *dZ  = malloc((size_t)T * group * g->out_sz * sizeof(float));
     float *dKs = malloc(((groups - 1) * ksz + (size_t)groups * g->out_c) * sizeof(float));
     float *Ap  = malloc((size_t)T * (mpad + TK_CONV_PB * NR) * TK_CONV_JC * sizeof(float));
+    tk_tap *taps = NULL;
+    if (single_output(g))
+        taps = malloc((size_t)T * g->kh * g->kw * sizeof *taps);
     float *Kt = NULL, *B3 = NULL;
     if (dX) {
         Kt = malloc((size_t)((g->kdim + MR - 1) / MR) * MR * g->out_c * sizeof(float));
@@ -1124,8 +1306,8 @@ static int conv_bwd_groups(const float *X, const float *K, const float *Z,
     if (ok) {
         if (dX) convb_pack_Kt(K, Kt, g->out_c, g->kdim);
         float *dbs = dKs + (groups - 1) * ksz;
-        tk_convb_group_ctx c = { X, Z, dY, Kt, dK, dX, dKs, dbs, dZ, Ap,
-                                 Ap + (size_t)T * mpad * TK_CONV_JC, B3,
+        tk_convb_group_ctx c = { X, K, Z, dY, Kt, dK, dX, dKs, dbs, dZ, Ap,
+                                 Ap + (size_t)T * mpad * TK_CONV_JC, B3, taps,
                                  *g, group, mpad, act };
         tk_parallel_for_shared(g->n, group, T, convb_group_worker, &c);
         for (int i = 0; i < groups - 1; i++) {
@@ -1138,7 +1320,7 @@ static int conv_bwd_groups(const float *X, const float *K, const float *Z,
                 for (int o = 0; o < g->out_c; o++) db[o] += dbs[(size_t)i * g->out_c + o];
         }
     }
-    free(dZ); free(dKs); free(Ap); free(Kt); free(B3);
+    free(dZ); free(dKs); free(Ap); free(taps); free(Kt); free(B3);
     return ok;
 }
 
@@ -1254,6 +1436,9 @@ void tk_conv2d_forward_f32(const float *X, const float *K, const float *bias,
         const tk_conv_geom g = conv_geom(n, in_c, in_h, in_w, out_c, kh, kw,
                                          stride, pad, oh, ow);
         const int Tg = tk_threads_for(work, TK_MT_FULL_CONV);
+        if (single_output(&g)
+            && conv_fwd_single(X, K, bias, Z, Y, &g, (tk_activation_t)act, Tg))
+            return;
         if (conv_fwd_gemm(X, K, bias, Z, Y, &g, (tk_activation_t)act, Tg))
             return;                               /* else: alloc failed, fall through */
     }
@@ -1709,43 +1894,6 @@ void tk_linear_forward_batch_f32(const float *W, const float *X,
                    (tk_activation_t)act);
 }
 
-/* t + a*b with the rounding pinned: fused where the target has the instruction.
- * Left to the compiler, the vector body fused and the scalar tail did not. */
-#if defined(__aarch64__)
-#define TK__MADD(t, a, b) __builtin_fmaf((a), (b), (t))
-#else
-#define TK__MADD(t, a, b) ((t) + (a) * (b))
-#endif
-
-enum { TK_LINB_RUN = 64 };       /* terms gathered before they are applied */
-
-/* d[i] += sum_k g[k] * v[k][i] over m terms, four at a time. The updates are
- * chained in order, so the bits are those of m separate passes, but d is loaded
- * and stored once per four. Callers leave out terms with g = 0: a relu layer
- * zeroes about half of them, and 0 * inf would turn d into nan. */
-static void linb_axpy(float *restrict d, const float *const *v, const float *g,
-                      int m, int n) {
-    int k = 0;
-    for (; k + 4 <= m; k += 4) {
-        const float *restrict a = v[k],     *restrict b = v[k + 1],
-                    *restrict c = v[k + 2], *restrict e = v[k + 3];
-        const float g0 = g[k], g1 = g[k + 1], g2 = g[k + 2], g3 = g[k + 3];
-        for (int i = 0; i < n; i++) {
-            float t = d[i];
-            t = TK__MADD(t, g0, a[i]);
-            t = TK__MADD(t, g1, b[i]);
-            t = TK__MADD(t, g2, c[i]);
-            t = TK__MADD(t, g3, e[i]);
-            d[i] = t;
-        }
-    }
-    for (; k < m; k++) {
-        const float *restrict vk = v[k];
-        const float gk = g[k];
-        for (int i = 0; i < n; i++) d[i] = TK__MADD(d[i], gk, vk[i]);
-    }
-}
-
 /* dW rows [o0, o1) + db, summed over the batch (rows disjoint, no locking). */
 static void linb_bwd_rows(const float *restrict X, const float *restrict Z,
                           const float *restrict dY,
@@ -1757,9 +1905,9 @@ static void linb_bwd_rows(const float *restrict X, const float *restrict Z,
         memset(dwr, 0, (size_t)in_dim * sizeof(float));
         float bsum = 0.0f;
         for (int s = 0; s < n; ) {
-            const float *v[TK_LINB_RUN];
-            float g[TK_LINB_RUN];
-            const int end = n - s < TK_LINB_RUN ? n : s + TK_LINB_RUN;
+            const float *v[TK_AXPY_RUN];
+            float g[TK_AXPY_RUN];
+            const int end = n - s < TK_AXPY_RUN ? n : s + TK_AXPY_RUN;
             int m = 0;
             for (; s < end; s++) {
                 const size_t at = (size_t)s * out_dim + o;
@@ -1769,7 +1917,7 @@ static void linb_bwd_rows(const float *restrict X, const float *restrict Z,
                 g[m] = gs;
                 v[m++] = X + (size_t)s * in_dim;
             }
-            linb_axpy(dwr, v, g, m, in_dim);
+            axpy_terms(dwr, v, g, m, in_dim);
         }
         if (db) db[o] = bsum;
     }
@@ -1785,9 +1933,9 @@ static void linb_bwd_dx(const float *restrict W, const float *restrict Z,
         memset(dxs, 0, (size_t)in_dim * sizeof(float));
         const size_t row = (size_t)s * out_dim;
         for (int o = 0; o < out_dim; ) {
-            const float *v[TK_LINB_RUN];
-            float g[TK_LINB_RUN];
-            const int end = out_dim - o < TK_LINB_RUN ? out_dim : o + TK_LINB_RUN;
+            const float *v[TK_AXPY_RUN];
+            float g[TK_AXPY_RUN];
+            const int end = out_dim - o < TK_AXPY_RUN ? out_dim : o + TK_AXPY_RUN;
             int m = 0;
             for (; o < end; o++) {
                 const float go = dY[row + o] * tk_act_grad_scalar(Z[row + o], act);
@@ -1795,7 +1943,7 @@ static void linb_bwd_dx(const float *restrict W, const float *restrict Z,
                 g[m] = go;
                 v[m++] = W + (size_t)o * in_dim;
             }
-            linb_axpy(dxs, v, g, m, in_dim);
+            axpy_terms(dxs, v, g, m, in_dim);
         }
     }
 }

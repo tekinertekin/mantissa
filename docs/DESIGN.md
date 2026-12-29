@@ -451,6 +451,14 @@ entry; `dX` is bit-identical.
 Summing the bias gradient in eight lanes looked good while there were three passes
 (0.80 on LeNet's first layer) and gained nothing after this change, so it stayed out.
 
+**One output channel skips the packing.** An auto-encoder's last layer writes one
+channel, so most of every tile is empty and laying out patches costs more than the
+convolution. There each tap adds a scaled, shifted input row to the output row,
+border pixels apart; `dX` is the same with rows and taps mirrored, and `dK` is a dot
+product per tap. Forward keeps the GEMM's order of taps and its bits. 16→1 at 28×28
+takes 0.43 of the time forward and 0.48 backward, the denoising auto-encoder trains
+in 0.84. With two channels it was 0.80 to 1.03, so the limit is one.
+
 ### Activation dispatch: switch beats a function pointer
 
 Intuition says an indirect `function pointer` avoids the cost of a `switch`.
@@ -571,6 +579,10 @@ moments compare two different machines.
   value, up to 7x slower) and compiling a separate nan-free copy of the loop
   (1.07-1.27x against 1.02-1.17x for passing a flag). A plain per-plane scan
   shipped instead.
+- **Dense layers through the conv tile kernel** (a 1×1 convolution) — 2.2 to 4.3x
+  slower at batch 32, break-even at batch 1024. The conv path packs both operands
+  on every call, and a dense layer's are already contiguous. Two samples per pass
+  over unpacked rows gave 1.2 to 1.4x instead.
 - **Leftover rows through the 4-row kernel for packed fp4** — 1.2x slower at ten
   outputs; unpacking four rows costs more than one or two single-row dots.
 
