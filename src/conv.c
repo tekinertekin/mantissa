@@ -1,5 +1,6 @@
 #include "conv.h"
 #include "pool.h"
+#include "sme.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -1883,6 +1884,7 @@ void tk_linear_forward_batch_f32(const float *W, const float *X,
                                  const float *bias, float *Z, float *Y,
                                  int n, int out_dim, int in_dim, int act) {
     if (n <= 0 || out_dim <= 0) return;
+    if (tk_sme_linear_forward(W, X, bias, Z, Y, n, out_dim, in_dim, act)) return;
     const int T = tk_threads_for((size_t)n * out_dim * in_dim, TK_MT_FULL_DENSE);
     if (T > 1) {
         tk_linb_ctx c = { W, X, bias, Z, Y, n, out_dim, in_dim,
@@ -1998,6 +2000,8 @@ void tk_linear_backward_batch_f32(const float *W, const float *X,
         if (db) memset(db, 0, (size_t)out_dim * sizeof(float));
         return;
     }
+    if (tk_sme_linear_backward(W, X, Z, dY, dW, db, dX, n, out_dim, in_dim, act))
+        return;
     /* dW and dX are one pass over the MACs each */
     const int T = tk_threads_for((size_t)n * out_dim * in_dim, TK_MT_FULL_DENSE / 2);
     if (T > 1) {

@@ -606,6 +606,85 @@ static void test_dense_leftover_rows(void) {
     check_ok(worst < 2e-6f, "dense forward: out_dim 1..%d matches float64 (max err %.1e)", OMAX, worst);
 }
 
+/* Big enough for the matrix unit where there is one (src/sme.c), with sizes on
+ * both sides of its 16- and 32-wide tiles and 256-deep blocks: forward and both
+ * gradients against float64. The arrays sit one float off alignment and end in a
+ * guard value. */
+#define DR_GUARD 12345.0f
+
+static float *guarded(size_t n) {
+    float *v = malloc((n + 2) * sizeof(float));
+    if (!v) abort();
+    v[n + 1] = DR_GUARD;
+    return v + 1;
+}
+
+static float worst_rel(const float *got, const double *want, size_t n, int *guard_ok) {
+    double err = 0.0, size = 1e-30;
+    for (size_t i = 0; i < n; i++) {
+        err = fmax(err, fabs(got[i] - want[i]));
+        size = fmax(size, fabs(want[i]));
+    }
+    *guard_ok &= got[n] == DR_GUARD;
+    return (float)(err / size);
+}
+
+static void test_dense_batch_reference(void) {
+    static const int shapes[][3] = {               /* n, out, in */
+        { 8, 16, 128 }, { 9, 31, 65 }, { 16, 32, 256 }, { 17, 33, 257 }, { 31, 48, 64 },
+        { 32, 49, 100 }, { 33, 64, 63 }, { 40, 70, 520 }, { 255, 16, 17 }, { 256, 17, 16 },
+        { 257, 20, 15 }, { 300, 40, 21 }, { 1, 70, 519 }, { 3, 65, 255 }, { 33, 8, 1000 },
+        { 300, 1, 200 }, { 64, 3, 512 }, { 20, 300, 40 },
+    };
+    float worst = 0.0f;
+    int guard_ok = 1;
+    tk_rng rng = tk_rng_seed(131);
+    for (size_t c = 0; c < sizeof shapes / sizeof *shapes; c++) {
+        const int n = shapes[c][0], out = shapes[c][1], in = shapes[c][2];
+        const int act = (int[]){ TK_ACT_IDENTITY, TK_ACT_RELU, TK_ACT_TANH }[c % 3];
+        const size_t nw = (size_t)out * in, nx = (size_t)n * in, ny = (size_t)n * out;
+        float *W = guarded(nw), *X = guarded(nx), *b = guarded(out), *G = guarded(ny);
+        float *Z = guarded(ny), *Y = guarded(ny);
+        float *dW = guarded(nw), *db = guarded(out), *dX = guarded(nx);
+        double *z = calloc(ny, sizeof *z), *rw = calloc(nw, sizeof *rw);
+        double *rb = calloc(out, sizeof *rb), *rx = calloc(nx, sizeof *rx);
+        if (!z || !rw || !rb || !rx) abort();
+        fill_rand(W, nw, &rng, 0.3f); fill_rand(X, nx, &rng, 1.0f);
+        fill_rand(b, out, &rng, 1.0f); fill_rand(G, ny, &rng, 1.0f);
+
+        tk_linear_forward_batch_f32(W, X, b, Z, Y, n, out, in, act);
+        tk_linear_backward_batch_f32(W, X, Z, G, dW, db, dX, n, out, in, act);
+        int act_ok = 1;
+        for (int s = 0; s < n; s++)
+            for (int o = 0; o < out; o++) {
+                const size_t at = (size_t)s * out + o;
+                z[at] = b[o];
+                for (int i = 0; i < in; i++)
+                    z[at] += (double)W[(size_t)o * in + i] * X[(size_t)s * in + i];
+                act_ok &= Y[at] == tk_act_scalar(Z[at], act);
+                const double dz = (double)G[at] * tk_act_grad_scalar(Z[at], act);
+                rb[o] += dz;
+                for (int i = 0; i < in; i++) {
+                    rw[(size_t)o * in + i] += dz * X[(size_t)s * in + i];
+                    rx[(size_t)s * in + i] += dz * W[(size_t)o * in + i];
+                }
+            }
+        float e = worst_rel(Z, z, ny, &guard_ok);
+        e = fmaxf(e, worst_rel(dW, rw, nw, &guard_ok));
+        e = fmaxf(e, worst_rel(db, rb, out, &guard_ok));
+        e = fmaxf(e, worst_rel(dX, rx, nx, &guard_ok));
+        guard_ok &= Y[ny] == DR_GUARD;
+        if (!act_ok) check_ok(0, "dense batch %dx%dx%d: Y is not act(Z)", n, out, in);
+        worst = fmaxf(worst, e);
+        float *const bufs[] = { W, X, b, G, Z, Y, dW, db, dX };
+        for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) free(bufs[i] - 1);
+        free(z); free(rw); free(rb); free(rx);
+    }
+    check_ok(worst < 2e-6f, "dense batch: forward and gradients match float64 (max err %.1e)",
+             worst);
+    check_ok(guard_ok, "dense batch: nothing written past the end");
+}
+
 /* Every window/stride against a plain reference: values, first-maximum index,
  * argmax left out, and a nan that must come through with its own index. */
 static void test_maxpool_reference(void) {
@@ -763,6 +842,7 @@ int main(void) {
     test_conv_training_reduces_loss();
 
     test_dense_leftover_rows();
+    test_dense_batch_reference();
     test_maxpool_reference();
     test_sgd_threaded();
     test_conv_wide_dk();

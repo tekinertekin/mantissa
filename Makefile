@@ -35,7 +35,7 @@ ifeq ($(LTO),1)
     LDFLAGS += -flto
 endif
 
-SRC     := src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c src/conv.c
+SRC     := src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c src/conv.c src/sme.c
 BUILD   := build
 
 UNAME_S := $(shell uname -s)
