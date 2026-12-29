@@ -171,6 +171,16 @@ def test_dense_softmax_sgd(tk):
     check(np.allclose(W, W0 - np.float32(0.01) * dW),
           "sgd_update W -= lr*dW")
 
+    for name, api in (("tk", tk), ("session", tk.session())):
+        A, B, v, m, s = W0.copy(), W0.copy(), *(np.zeros_like(W0) for _ in range(3))
+        api.momentum_update(A, dW, v, A.size, 0.01, 0.9)
+        api.momentum_update(A, dW, v, A.size, 0.01, 0.9)
+        check(np.allclose(A, W0 - np.float32(0.029) * dW),
+              f"{name}.momentum_update: two steps, the second 1.9 times as long")
+        api.adam_update(B, dW, m, s, B.size, 1, 0.01)
+        check(np.allclose(B, W0 - 0.01 * np.sign(dW), atol=1e-5),
+              f"{name}.adam_update: the first step is the learning rate")
+
 
 def main():
     tk = Mantissa()

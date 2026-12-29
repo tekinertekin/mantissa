@@ -268,6 +268,17 @@ class Mantissa:
             _f32p, _i32p, _f32p,                  # logits, labels, dlogits
             ctypes.c_int, ctypes.c_int,           # n, classes
         ]
+        self._lib.tk_momentum_update_f32.restype = None
+        self._lib.tk_momentum_update_f32.argtypes = [
+            _f32p, _f32p, _f32p, ctypes.c_int,    # W, dW, v, n
+            ctypes.c_float, ctypes.c_float,       # lr, momentum
+        ]
+        self._lib.tk_adam_update_f32.restype = None
+        self._lib.tk_adam_update_f32.argtypes = [
+            _f32p, _f32p, _f32p, _f32p,           # W, dW, mean, square
+            ctypes.c_int, ctypes.c_int,           # n, step
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ]
         self._lib.tk_sgd_update_f32.restype = None
         self._lib.tk_sgd_update_f32.argtypes = [
             _f32p, _f32p, ctypes.c_int, ctypes.c_float,  # W, dW, n, lr
@@ -642,6 +653,22 @@ class Mantissa:
             dX_wb()
         return dX
 
+    def momentum_update(self, W, dW, v, n: int, lr: float, momentum: float):
+        """SGD with momentum: v = momentum * v + dW, W -= lr * v, in place.
+        C-contiguous float32 numpy arrays; v starts as zeros."""
+        self._lib.tk_momentum_update_f32(
+            _bind_c_float(W, n, "W"), _bind_c_float(dW, n, "dW"),
+            _bind_c_float(v, n, "v"), n, lr, momentum)
+
+    def adam_update(self, W, dW, mean, square, n: int, step: int, lr: float,
+                    beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8):
+        """Adam (Kingma & Ba, 2015) in place, on C-contiguous float32 numpy
+        arrays. mean and square start as zeros; step counts from 1."""
+        self._lib.tk_adam_update_f32(
+            _bind_c_float(W, n, "W"), _bind_c_float(dW, n, "dW"),
+            _bind_c_float(mean, n, "mean"), _bind_c_float(square, n, "square"),
+            n, step, lr, beta1, beta2, eps)
+
     def sgd_update_list(self, Ws, dWs, lr: float):
         """SGD over a LIST of parameter tensors in ONE crossing:
         Ws[i] -= lr * dWs[i], elementwise, C-contiguous float32 numpy arrays
@@ -855,6 +882,16 @@ class Session:
     def bce_logits(self, Z, T, dZ, n) -> float:
         return float(self._lib.tk_bce_logits(
             self._fp(Z, n, "Z"), self._fp(T, n, "T"), self._fp(dZ, n, "dZ"), n))
+
+    def momentum_update(self, W, dW, v, n, lr, momentum):
+        self._lib.tk_momentum_update_f32(self._fp(W, n, "W"), self._fp(dW, n, "dW"),
+                                         self._fp(v, n, "v"), n, lr, momentum)
+
+    def adam_update(self, W, dW, mean, square, n, step, lr,
+                    beta1=0.9, beta2=0.999, eps=1e-8):
+        self._lib.tk_adam_update_f32(
+            self._fp(W, n, "W"), self._fp(dW, n, "dW"), self._fp(mean, n, "mean"),
+            self._fp(square, n, "square"), n, step, lr, beta1, beta2, eps)
 
     def sgd_update(self, W, dW, n, lr):
         self._lib.tk_sgd_update_f32(self._fp(W, n, "W"),

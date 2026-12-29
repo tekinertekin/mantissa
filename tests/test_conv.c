@@ -807,6 +807,40 @@ static void test_sgd_threaded(void) {
     free(W); free(dW); free(R);
 }
 
+/* Three steps against the formulas in float64; the long one is past the threading
+ * threshold. */
+static void test_momentum_and_adam(void) {
+    static const int sizes[] = { 1, 7, 33, (1 << 19) + 5 };
+    double worst_m = 0.0, worst_a = 0.0;
+    for (size_t t = 0; t < sizeof sizes / sizeof *sizes; t++) {
+        const int n = sizes[t];
+        float *A = malloc(n * sizeof *A), *B = malloc(n * sizeof *B), *g = malloc(n * sizeof *g);
+        float *v = calloc(n, sizeof *v), *m = calloc(n, sizeof *m), *s = calloc(n, sizeof *s);
+        double *ref = calloc((size_t)n * 5, sizeof *ref);
+        if (!A || !B || !g || !v || !m || !s || !ref) abort();
+        double *a = ref, *b = ref + n, *rv = b + n, *rm = rv + n, *rs = rm + n;
+        for (int i = 0; i < n; i++) a[i] = b[i] = A[i] = B[i] = (float)(i % 17) * 0.1f - 0.8f;
+        for (int step = 1; step <= 3; step++) {
+            for (int i = 0; i < n; i++) g[i] = (float)((i * step) % 13 - 6) * 0.25f;
+            tk_momentum_update_f32(A, g, v, n, 0.1f, 0.9f);
+            tk_adam_update_f32(B, g, m, s, n, step, 0.01, 0.9, 0.999, 1e-8);
+            for (int i = 0; i < n; i++) {
+                rv[i] = 0.9 * rv[i] + g[i];
+                a[i] -= 0.1 * rv[i];
+                rm[i] = 0.9 * rm[i] + 0.1 * g[i];
+                rs[i] = 0.999 * rs[i] + 0.001 * g[i] * g[i];
+                b[i] -= 0.01 * (rm[i] / (1 - pow(0.9, step)))
+                      / (sqrt(rs[i] / (1 - pow(0.999, step))) + 1e-8);
+                worst_m = fmax(worst_m, fabs(A[i] - a[i]));
+                worst_a = fmax(worst_a, fabs(B[i] - b[i]));
+            }
+        }
+        free(A); free(B); free(g); free(v); free(m); free(s); free(ref);
+    }
+    check_ok(worst_m < 1e-6, "momentum follows the formula (max error %.1e)", worst_m);
+    check_ok(worst_a < 1e-6, "adam follows the paper (max error %.1e)", worst_a);
+}
+
 /* 128 input channels give 1152 taps, enough for dK to be split by taps on up to
  * twelve threads. The per-sample reference is a plain triple loop. */
 static void test_conv_wide_dk(void) {
@@ -918,6 +952,7 @@ int main(void) {
     test_conv_batch_reference();
     test_maxpool_reference();
     test_sgd_threaded();
+    test_momentum_and_adam();
     test_conv_wide_dk();
     test_conv_pad_width_sweep(2, 2, 3);
     test_conv_pad_width_sweep(40, 3, 3);          /* threaded: groups of samples */

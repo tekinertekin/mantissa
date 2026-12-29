@@ -2107,6 +2107,58 @@ void tk_sgd_update_list_f32(float *const *Ws, const float *const *dWs,
         tk_sgd_update_f32(Ws[i], dWs[i], ns[i], lr);
 }
 
+typedef struct { float *W; const float *dW; float *v; float lr, momentum; } tk_momentum_ctx;
+
+static void momentum_worker(void *p, int b, int e, int worker) {
+    (void)worker;
+    const tk_momentum_ctx *c = (const tk_momentum_ctx *)p;
+    float *restrict W = c->W, *restrict v = c->v;
+    const float *restrict g = c->dW;
+    const float lr = c->lr, momentum = c->momentum;
+    for (int i = b; i < e; i++) {
+        v[i] = momentum * v[i] + g[i];
+        W[i] -= lr * v[i];
+    }
+}
+
+void tk_momentum_update_f32(float *W, const float *dW, float *v, int n,
+                            float lr, float momentum) {
+    tk_momentum_ctx c = { W, dW, v, lr, momentum };
+    const int T = tk_threads_for((size_t)(n > 0 ? n : 0) * 2, TK_MT_FULL_GEMV);
+    if (T > 1) tk_parallel_for_n(n, 16, T, momentum_worker, &c);
+    else       momentum_worker(&c, 0, n, 0);
+}
+
+typedef struct {
+    float *W; const float *dW; float *mean, *square;
+    float rate, unbias, beta1, beta2, rest1, rest2, eps;
+} tk_adam_ctx;
+
+static void adam_worker(void *p, int b, int e, int worker) {
+    (void)worker;
+    const tk_adam_ctx c = *(const tk_adam_ctx *)p;
+    float *restrict W = c.W, *restrict mean = c.mean, *restrict square = c.square;
+    const float *restrict g = c.dW;
+    for (int i = b; i < e; i++) {
+        mean[i]   = c.beta1 * mean[i] + c.rest1 * g[i];
+        square[i] = c.beta2 * square[i] + c.rest2 * g[i] * g[i];
+        W[i] -= c.rate * mean[i] / (sqrtf(square[i]) * c.unbias + c.eps);
+    }
+}
+
+void tk_adam_update_f32(float *W, const float *dW, float *mean, float *square, int n,
+                        int step, double lr, double beta1, double beta2, double eps) {
+    /* The corrections for starting at zero go into the rate and the root. */
+    tk_adam_ctx c = { W, dW, mean, square,
+                      (float)(lr / (1.0 - pow(beta1, step))),
+                      (float)(1.0 / sqrt(1.0 - pow(beta2, step))),
+                      (float)beta1, (float)beta2,
+                      (float)(1.0 - beta1), (float)(1.0 - beta2), (float)eps };
+    const int T = tk_threads_for((size_t)(n > 0 ? n : 0) * 8, TK_MT_FULL_GEMV);
+    if (T > 1) tk_parallel_for_n(n, 16, T, adam_worker, &c);
+    else       adam_worker(&c, 0, n, 0);
+}
+
 /* --- nearest-neighbor upsample ------------------------------------------- */
 
 /* Forward: build each output row once by repeating every input value k

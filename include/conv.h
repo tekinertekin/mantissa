@@ -97,6 +97,17 @@ TK_API void tk_sgd_update_f32(float *W, const float *dW, int n, float lr);
 TK_API void tk_sgd_update_list_f32(float *const *Ws, const float *const *dWs,
                                    const int *ns, int count, float lr);
 
+/* SGD with momentum (Polyak, 1964, as PyTorch writes it):
+ * v = momentum * v + dW, W -= lr * v. v starts as zeros. */
+TK_API void tk_momentum_update_f32(float *W, const float *dW, float *v, int n,
+                                   float lr, float momentum);
+
+/* Adam (Kingma & Ba, 2015, algorithm 1). mean and square start as zeros and belong
+ * to W; step counts from 1. The usual constants are 0.9, 0.999 and 1e-8, in double
+ * because 1 - beta2 would otherwise lose half its digits. */
+TK_API void tk_adam_update_f32(float *W, const float *dW, float *mean, float *square, int n,
+                               int step, double lr, double beta1, double beta2, double eps);
+
 /* Nearest-neighbor 2-D upsample by integer factor k (NCHW):
  *   X : n x c x h x w   ->   Y : n x c x (h*k) x (w*k)
  * Backward is the exact adjoint: dX = k x k block-sum of dY.
