@@ -1699,18 +1699,37 @@ typedef struct {
     tk_activation_t act;
 } tk_linb_bwd_ctx;
 
-static void linb_bwd_rows_worker(void *p, int o0, int o1, int worker) {
-    (void)worker;
-    const tk_linb_bwd_ctx *c = (const tk_linb_bwd_ctx *)p;
-    linb_bwd_rows(c->X, c->Z, c->dY, c->dW, c->db, o0, o1,
-                  c->n, c->out_dim, c->in_dim, c->act);
+enum { TK_LINB_PIECES = 2 };     /* pieces per thread, for dW and for dX */
+
+/* Both halves of the backward pass in one job: pieces [0, dw_pieces) are row
+ * ranges of dW, the rest are sample ranges of dX. */
+typedef struct {
+    tk_linb_bwd_ctx pass;
+    int dw_pieces, dx_pieces;
+} tk_linb_bwd_job;
+
+static int piece_start(int i, int pieces, int n) {
+    return (int)((long long)i * n / pieces);
 }
 
-static void linb_bwd_dx_worker(void *p, int s0, int s1, int worker) {
+static void linb_bwd_worker(void *p, int begin, int end, int worker) {
     (void)worker;
-    const tk_linb_bwd_ctx *c = (const tk_linb_bwd_ctx *)p;
-    linb_bwd_dx(c->W, c->Z, c->dY, c->dX, s0, s1,
-                c->out_dim, c->in_dim, c->act);
+    const tk_linb_bwd_job *job = (const tk_linb_bwd_job *)p;
+    const tk_linb_bwd_ctx *c = &job->pass;
+    for (int i = begin; i < end; i++) {
+        if (i < job->dw_pieces) {
+            linb_bwd_rows(c->X, c->Z, c->dY, c->dW, c->db,
+                          piece_start(i, job->dw_pieces, c->out_dim),
+                          piece_start(i + 1, job->dw_pieces, c->out_dim),
+                          c->n, c->out_dim, c->in_dim, c->act);
+        } else {
+            const int k = i - job->dw_pieces;
+            linb_bwd_dx(c->W, c->Z, c->dY, c->dX,
+                        piece_start(k, job->dx_pieces, c->n),
+                        piece_start(k + 1, job->dx_pieces, c->n),
+                        c->out_dim, c->in_dim, c->act);
+        }
+    }
 }
 
 void tk_linear_backward_batch_f32(const float *W, const float *X,
@@ -1723,18 +1742,23 @@ void tk_linear_backward_batch_f32(const float *W, const float *X,
         if (db) memset(db, 0, (size_t)out_dim * sizeof(float));
         return;
     }
-    tk_linb_bwd_ctx c = { W, X, Z, dY, dW, db, dX, n, out_dim, in_dim,
-                          (tk_activation_t)act };
     /* dW and dX are one pass over the MACs each */
     const int T = tk_threads_for((size_t)n * out_dim * in_dim, TK_MT_FULL_DENSE / 2);
-    if (T > 1) tk_parallel_for_n(out_dim, 1, T, linb_bwd_rows_worker, &c);
-    else    linb_bwd_rows(X, Z, dY, dW, db, 0, out_dim, n, out_dim, in_dim,
-                          (tk_activation_t)act);
-    if (dX) {
-        if (T > 1) tk_parallel_for_n(n, 1, T, linb_bwd_dx_worker, &c);
-        else    linb_bwd_dx(W, Z, dY, dX, 0, n, out_dim, in_dim,
-                            (tk_activation_t)act);
+    if (T > 1) {
+        const int pieces = TK_LINB_PIECES * T;
+        tk_linb_bwd_job job = {
+            { W, X, Z, dY, dW, db, dX, n, out_dim, in_dim, (tk_activation_t)act },
+            pieces < out_dim ? pieces : out_dim,
+            !dX ? 0 : pieces < n ? pieces : n,
+        };
+        tk_parallel_for_shared(job.dw_pieces + job.dx_pieces, 1, T,
+                               linb_bwd_worker, &job);
+        return;
     }
+    linb_bwd_rows(X, Z, dY, dW, db, 0, out_dim, n, out_dim, in_dim,
+                  (tk_activation_t)act);
+    if (dX)
+        linb_bwd_dx(W, Z, dY, dX, 0, n, out_dim, in_dim, (tk_activation_t)act);
 }
 
 float tk_softmax_xent_f32(const float *logits, const int32_t *labels,

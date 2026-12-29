@@ -290,6 +290,14 @@ time and fell back to one update per pass. The order is kept, and so are the bit
 Same measurement: 0.78 (32×128×3136), 0.87 (32×200×300), 0.95 to 0.98 for the small
 layers.
 
+`dW` and `dX` used to be two jobs, so two wake-ups. They are now one: two pieces per
+thread for each of them, taken from a shared counter (`tk_parallel_for_shared`), so
+the fast cores do more and nobody waits in between. Every row of `dW` and every
+sample of `dX` is still written by one thread, hence the same bits. With the
+gathering above: 0.55 (32×120×400), 0.59 (64×256×784), 0.60 (32×128×3136), 0.65
+(32×200×300), 0.79 (32×1024×4096). Six pieces per thread instead of two made the
+largest one 34% slower.
+
 ### The conv path: the batch is one GEMM
 
 The first conv implementation was per-sample: im2col one sample's patch
