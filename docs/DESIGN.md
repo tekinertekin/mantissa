@@ -374,6 +374,10 @@ Mini-VGG 0.40, the convolutional auto-encoder 0.62.
   half as long after the change.
 - **The border is written from streaming mode.** With `memcpy` on the core the padded
   image had to come back out of its cache, and 64 channels of 14×14 took twice as long.
+- **Large images go through fewer at a time.** Emptying the tiles of `dK` is shared by
+  up to eight samples, but by no more than it takes to reach 4096 patches: past that
+  the transposed copies only push each other out of the L2 cache. Training on 128×128
+  images, batch 8: 0.34 to 0.25 s and 201 to 155 MiB, same bits.
 - **What stays on NEON:** strides other than 1; fewer than 12 taps, where emptying the
   tile costs more than filling it; tiles filled to less than 48 of 256; the backward
   pass with fewer than 6 input or 8 output channels; and the backward pass of kernels

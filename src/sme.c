@@ -244,7 +244,8 @@ static size_t padded_size(const conv_shape *g) {
     return (size_t)g->in_c * (g->in_h + 2 * g->pad) * (g->in_w + 2 * g->pad);
 }
 
-enum { TK_SME_RUN = 16, TK_SME_GROUP = 8 };     /* pixels per run, samples per dK step */
+/* pixels per run; samples per dK step, fewer once they make up this many patches */
+enum { TK_SME_RUN = 16, TK_SME_GROUP = 8, TK_SME_PATCHES = 4096 };
 
 /* Is there enough to add up per tile to pay for emptying it, and are the tiles full
  * enough (multiplications per FMOPA, 256 at best) to beat NEON on every core? */
@@ -544,7 +545,8 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
     /* dX pads both ways alike. Asked for or not, so that dK does not depend on it. */
     if (kh != kw || pad > kh - 1) return 0;
     const int oh = out_h(&g), ow = out_w(&g), plane = oh * ow, area = kh * kw;
-    const int pw = in_w + 2 * pad, group = least(n, TK_SME_GROUP);
+    const int pw = in_w + 2 * pad;
+    const int group = least(least(n, TK_SME_GROUP), (TK_SME_PATCHES + plane - 1) / plane);
     const size_t in = (size_t)in_c * in_h * in_w, out = (size_t)out_c * plane;
     const size_t padded = padded_size(&g), kernel = (size_t)out_c * in_c;
     const conv_shape back = { out_c, oh, ow, in_c, kh, kw, kh - 1 - pad };
