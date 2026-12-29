@@ -182,10 +182,38 @@ def test_dense_softmax_sgd(tk):
               f"{name}.adam_update: the first step is the learning rate")
 
 
+def test_rnn(tk):
+    s, rng = tk.session(), np.random.default_rng(4)
+    steps, n, d, u = 5, 3, 4, 6
+    f = lambda *shape: rng.normal(size=shape).astype(np.float32)
+    W, b, X, h, dH = f(u, d + u), f(u), f(steps, n, d), f(n, u), f(steps, n, u)
+    joined, H = np.empty((steps, n, d + u), np.float32), np.empty((steps, n, u), np.float32)
+    s.rnn_forward(W, b, X, h, joined, H, steps, n, d, u)
+    want, state = [], h
+    for x in X:
+        state = np.tanh(np.concatenate([x, state], axis=1) @ W.T + b)
+        want.append(state)
+    check(np.allclose(H, want, atol=1e-5), "rnn_forward == the recurrence in numpy")
+    dZ, dX = np.empty_like(H), np.empty_like(X)
+    s.rnn_backward(W, H, dH, dZ, dX, steps, n, d, u)
+    check(np.allclose(dX, dZ @ W[:, :d], atol=1e-5), "rnn_backward: dX == dZ W")
+    s.rnn_backward(W, H, dH, H, None, steps, n, d, u)
+    check(np.array_equal(H, dZ), "rnn_backward in place, without dX")
+    ids, dW = np.array([1, 0, 1], np.int32), np.empty((2, 4), np.float32)
+    s.embedding_backward(ids, X[0], dW, 3, 2, 4)
+    check(np.array_equal(dW, [X[0, 1], X[0, 0] + X[0, 2]]), "embedding_backward adds rows")
+    try:
+        s.embedding_backward(ids, X[0], dW[:1], 3, 1, 4)
+        check(False, "embedding_backward: id out of range")
+    except ValueError as e:
+        check("ids" in str(e), "embedding_backward: id out of range")
+
+
 def main():
     tk = Mantissa()
     print(f"CNN binding smoke test (lib dtype={tk.dtype}; conv family is f32):")
     check(hasattr(tk, "conv2d_forward"), "feature detection: conv2d_forward")
+    test_rnn(tk)
     test_conv(tk, n=2, in_c=3, in_h=8, in_w=6, out_c=5, kh=3, kw=2,
               stride=1, pad=1, act=TANH, name="s1 p1 3x2 tanh")
     test_conv(tk, n=3, in_c=2, in_h=9, in_w=7, out_c=4, kh=3, kw=3,

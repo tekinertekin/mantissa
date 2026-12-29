@@ -330,6 +330,8 @@ Runnable cross-check: [`python/test_conv_binding.py`](../python/test_conv_bindin
 | A whole batch through a float32 dense layer (CNN head) | `tk_linear_forward_batch_f32` / `tk_linear_backward_batch_f32` |
 | Softmax + cross-entropy, fused (loss + dlogits) | `tk_softmax_xent_f32` |
 | Plain float32 SGD update | `tk_sgd_update_f32` |
+| A recurrent layer over a whole sequence, fwd/bwd | `tk_rnn_forward_f32` / `tk_rnn_backward_f32` |
+| Gradient of an embedding table | `tk_embedding_backward_f32` |
 | SGD with momentum / Adam, float32 | `tk_momentum_update_f32` / `tk_adam_update_f32` |
 | Conv/pool output spatial size | `tk_conv2d_out_dim` |
 | Know the active dtype from Python | `Mantissa().dtype` |

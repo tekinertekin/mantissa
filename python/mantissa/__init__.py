@@ -279,6 +279,20 @@ class Mantissa:
             ctypes.c_int, ctypes.c_int,           # n, step
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ]
+        self._lib.tk_rnn_forward_f32.restype = None
+        self._lib.tk_rnn_forward_f32.argtypes = [
+            _f32p, _f32p, _f32p, _f32p, _f32p, _f32p,  # W, b, X, h0, in, H
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # steps, n, d, u
+        ]
+        self._lib.tk_rnn_backward_f32.restype = ctypes.c_int
+        self._lib.tk_rnn_backward_f32.argtypes = [
+            _f32p, _f32p, _f32p, _f32p, _f32p,    # W, H, dH, dZ, dX (or NULL)
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        self._lib.tk_embedding_backward_f32.restype = ctypes.c_int
+        self._lib.tk_embedding_backward_f32.argtypes = [
+            _i32p, _f32p, _f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
         self._lib.tk_sgd_update_f32.restype = None
         self._lib.tk_sgd_update_f32.argtypes = [
             _f32p, _f32p, ctypes.c_int, ctypes.c_float,  # W, dW, n, lr
@@ -882,6 +896,35 @@ class Session:
     def bce_logits(self, Z, T, dZ, n) -> float:
         return float(self._lib.tk_bce_logits(
             self._fp(Z, n, "Z"), self._fp(T, n, "T"), self._fp(dZ, n, "dZ"), n))
+
+    def rnn_forward(self, W, b, X, h0, joined, H, steps, n, d, u):
+        """h[t] = tanh([x[t], h[t-1]] W^T + b) for all steps, see rnn.h.
+        ``joined`` receives [x[t], h[t-1]] for the backward pass."""
+        self._lib.tk_rnn_forward_f32(
+            self._fp(W, u * (d + u), "W"), self._fp(b, u, "b"),
+            self._fp(X, steps * n * d, "X"), self._fp(h0, n * u, "h0"),
+            self._fp(joined, steps * n * (d + u), "joined"),
+            self._fp(H, steps * n * u, "H"), steps, n, d, u)
+        return H
+
+    def rnn_backward(self, W, H, dH, dZ, dX, steps, n, d, u):
+        """Backpropagation through time: dZ from dH, and dX unless it is None.
+        dZ may be H."""
+        if not self._lib.tk_rnn_backward_f32(
+                self._fp(W, u * (d + u), "W"), self._fp(H, steps * n * u, "H"),
+                self._fp(dH, steps * n * u, "dH"), self._fp(dZ, steps * n * u, "dZ"),
+                None if dX is None else self._fp(dX, steps * n * d, "dX"),
+                steps, n, d, u):
+            raise MemoryError("rnn_backward")
+        return dZ
+
+    def embedding_backward(self, ids, dY, dW, n, rows, dim):
+        """dW[ids[i]] += dY[i], starting from zeros."""
+        if not self._lib.tk_embedding_backward_f32(
+                self._ip(ids, n, "ids"), self._fp(dY, n * dim, "dY"),
+                self._fp(dW, rows * dim, "dW"), n, rows, dim):
+            _check_range(ids, rows, "ids")
+        return dW
 
     def momentum_update(self, W, dW, v, n, lr, momentum):
         self._lib.tk_momentum_update_f32(self._fp(W, n, "W"), self._fp(dW, n, "dW"),

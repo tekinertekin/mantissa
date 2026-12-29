@@ -1,6 +1,8 @@
 #ifndef MANTISSA_SME_H
 #define MANTISSA_SME_H
 
+#include <stddef.h>
+
 /* Batched float32 dense and convolution layers on the matrix unit of Apple's M4 and
  * later (Arm SME2). One unit serves a whole core cluster and one thread fills it, so
  * these run on the calling thread. */
@@ -21,5 +23,15 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
                          const float *dY, float *dK, float *db, float *dX,
                          int n, int in_c, int in_h, int in_w,
                          int out_c, int kh, int kw, int stride, int pad, int act);
+
+/* Pieces for rnn.c, which keeps a matrix rearranged over many products. Call the last
+ * two only if tk_sme_present(). */
+enum { TK_SME_PANEL = 32 };
+int tk_sme_present(void);
+float *tk_sme_scratch(size_t floats);                /* aligned for the unit; free() it */
+void tk_sme_transpose(const float *S, float *D, int m, int n);        /* D[n x m] = S^T */
+/* Y[n x m] = X[n x k] M[k x m]; pack holds TK_SME_PANEL * k floats. */
+void tk_sme_matmul(const float *X, const float *M, float *Y, int n, int k, int m,
+                   float *pack);
 
 #endif

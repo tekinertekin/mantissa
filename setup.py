@@ -36,6 +36,7 @@ SOURCES = [
     "src/pool.c",
     "src/conv.c",
     "src/sme.c",
+    "src/rnn.c",
 ]
 
 DTYPE = os.environ.get("MANTISSA_DTYPE", "2")   # 2 = bfloat16 (Makefile default)

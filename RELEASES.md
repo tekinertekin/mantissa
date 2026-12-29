@@ -58,6 +58,9 @@ shapes that the downstream packages actually train.
   gradient at any logit.
 - `tk_momentum_update_f32` and `tk_adam_update_f32` (`momentum_update`, `adam_update`),
   in one pass over the arrays: 82,000 parameters take Adam 22 µs, 196 in numpy.
+- `tk_rnn_forward_f32` and `tk_rnn_backward_f32` run a tanh recurrence over a whole
+  sequence, `tk_embedding_backward_f32` adds up the gradient of a lookup table
+  (`rnn_forward`, `rnn_backward`, `embedding_backward` on a `Session`).
 - `tk_maxpool2d_f32` takes `argmax = NULL` for inference.
 - `make EXTRA=...` passes flags to any target; `make testpool`.
 

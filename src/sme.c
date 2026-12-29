@@ -626,6 +626,22 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
     return 1;
 }
 
+int tk_sme_present(void) { return have_unit(); }
+float *tk_sme_scratch(size_t floats) { return scratch(floats); }
+
+void tk_sme_transpose(const float *S, float *D, int m, int n) {
+    transpose(S, (size_t)n, D, (size_t)m, (size_t)m, (size_t)n);
+}
+
+void tk_sme_matmul(const float *X, const float *M, float *Y, int n, int k, int m,
+                   float *pack) {
+    for (int i = 0; i < n; i += TK_SME_NR) {
+        const int ni = least(TK_SME_NR, n - i);
+        transpose(X + (size_t)i * k, k, pack, TK_SME_NR, ni, k);
+        outer_sum(pack, TK_SME_NR, M, m, Y + (size_t)i * m, m, ni, m, k, 0);
+    }
+}
+
 #else  /* no SME in this build */
 
 int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
@@ -659,6 +675,14 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
     (void)in_c; (void)in_h; (void)in_w; (void)out_c; (void)kh; (void)kw;
     (void)stride; (void)pad; (void)act;
     return 0;
+}
+
+int tk_sme_present(void) { return 0; }
+float *tk_sme_scratch(size_t floats) { return malloc((floats ? floats : 1) * sizeof(float)); }
+void tk_sme_transpose(const float *S, float *D, int m, int n) { (void)S; (void)D; (void)m; (void)n; }
+void tk_sme_matmul(const float *X, const float *M, float *Y, int n, int k, int m,
+                   float *pack) {
+    (void)X; (void)M; (void)Y; (void)n; (void)k; (void)m; (void)pack;
 }
 
 #endif
