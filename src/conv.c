@@ -337,6 +337,7 @@ static void convg_pack_run(const float *restrict xs, float *restrict dst,
                 for (int kx = 0; kx < g->kw; kx++, d += NR) {
                     const int lo = ixb + kx;         /* src ix for t = 0 */
                     int a = lo < 0 ? -lo : 0;        /* first in-image t */
+                    if (a > run) a = run;        /* the run ends left of the image */
                     int b = (lo + run > g->in_w) ? g->in_w - lo : run;
                     if (b < a) b = a;
                     for (int t = 0; t < a; t++)   d[t] = 0.0f;
@@ -830,6 +831,7 @@ static void convb_pack_colsT(const float *restrict X, float *restrict Bp,
             if (g->stride == 1) {
                 const int lo = ixb + kx;
                 int a = lo < 0 ? -lo : 0;
+                if (a > run) a = run;        /* the run ends left of the image */
                 int b = (lo + run > g->in_w) ? g->in_w - lo : run;
                 if (b < a) b = a;
                 for (int r = 0; r < a; r++)   d[(size_t)r * NR] = 0.0f;

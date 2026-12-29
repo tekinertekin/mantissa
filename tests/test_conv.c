@@ -681,6 +681,47 @@ static void test_conv_wide_dk(void) {
     free(X); free(dY); free(Z); free(W); free(dK);
 }
 
+/* Stride 1 over every width from 5 to 24 at padding 0 to 3: the last columns of
+ * a row can form a packed run shorter than the padding. */
+static void test_conv_pad_width_sweep(void) {
+    enum { N = 2, IC = 2, OC = 3, H = 7, WMAX = 24, KMAX = 5 };
+    float X[N * IC * H * WMAX], W[OC * IC * KMAX * KMAX], dK[OC * IC * KMAX * KMAX], db[OC];
+    float dX[N * IC * H * WMAX];
+    tk_rng rng = tk_rng_seed(97);
+    fill_rand(X, sizeof X / sizeof *X, &rng, 1.0f);
+    fill_rand(W, sizeof W / sizeof *W, &rng, 1.0f);
+    int bad = 0, shapes = 0;
+    for (int k = 1; k <= KMAX; k += 2) for (int pad = 0; pad <= 3; pad++) for (int w = 5; w <= WMAX; w++) {
+        const int oh = tk_conv2d_out_dim(H, k, 1, pad), ow = tk_conv2d_out_dim(w, k, 1, pad);
+        const size_t ysz = (size_t)N * OC * oh * ow, ksz = OC * IC * k * k, xsz = N * IC * H * w;
+        float *Y = malloc(ysz * 4), *Z = malloc(ysz * 4), *G = malloc(ysz * 4);
+        double *rY = calloc(ysz, 8), *rK = calloc(ksz, 8), *rX = calloc(xsz, 8);
+        if (!Y || !Z || !G || !rY || !rK || !rX) { check_ok(0, "pad sweep: alloc failed"); return; }
+        fill_rand(G, ysz, &rng, 1.0f);
+        for (int s = 0; s < N; s++) for (int o = 0; o < OC; o++)
+        for (int y = 0; y < oh; y++) for (int x = 0; x < ow; x++) {
+            const size_t yi = ((size_t)(s * OC + o) * oh + y) * ow + x;
+            for (int c = 0; c < IC; c++) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) {
+                const int iy = y - pad + a, ix = x - pad + b;
+                if (iy < 0 || iy >= H || ix < 0 || ix >= w) continue;
+                const size_t ki = ((o * IC + c) * k + a) * k + b, xi = ((s * IC + c) * H + iy) * w + ix;
+                rY[yi] += (double)W[ki] * X[xi];
+                rK[ki] += (double)G[yi] * X[xi];
+                rX[xi] += (double)G[yi] * W[ki];
+            }
+        }
+        tk_conv2d_forward_f32(X, W, NULL, Z, Y, N, IC, H, w, OC, k, k, 1, pad, TK_ACT_IDENTITY);
+        tk_conv2d_backward_f32(X, W, Z, G, dK, db, dX, N, IC, H, w, OC, k, k, 1, pad, TK_ACT_IDENTITY);
+        int wrong = 0;
+        for (size_t i = 0; i < ysz; i++) wrong += !(fabs(rY[i] - Y[i]) < 1e-4);
+        for (size_t i = 0; i < ksz; i++) wrong += !(fabs(rK[i] - dK[i]) < 1e-3);
+        for (size_t i = 0; i < xsz; i++) wrong += !(fabs(rX[i] - dX[i]) < 1e-4);
+        bad += wrong != 0; shapes++;
+        free(Y); free(Z); free(G); free(rY); free(rK); free(rX);
+    }
+    check_ok(bad == 0, "conv, pad 0-3 at widths 5-24: %d of %d shapes wrong", bad, shapes);
+}
+
 int main(void) {
     printf("Conv/pool/dense-batch gradient check (float32, central differences):\n");
 
@@ -721,6 +762,7 @@ int main(void) {
     test_maxpool_reference();
     test_sgd_threaded();
     test_conv_wide_dk();
+    test_conv_pad_width_sweep();
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }
