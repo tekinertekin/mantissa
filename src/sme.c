@@ -129,17 +129,15 @@ static void transpose(const float *S, size_t lds, float *D, size_t ldd,
     }
 }
 
-/* Below these the NEON kernels win. Measured on an M4, see docs/DESIGN.md: the
- * forward pass has two matrices to transpose first, and with few outputs most of
- * a tile goes unused. The backward pass needs less, more if there is a slope to
- * multiply in. */
-static int forward_pays(int n, int out_dim, int in_dim) {
-    const size_t macs = (size_t)n * out_dim * in_dim;
-    return n >= 8 && out_dim >= 8 && macs >= (out_dim < 16 ? 1u << 18 : 1u << 14);
+/* Below this the NEON kernels win: the operands have to travel to the unit and
+ * back. Measured with other work in between, see docs/DESIGN.md. The forward pass
+ * also transposes two matrices, and with few outputs most of a tile stays empty. */
+static int worth_the_trip(int n, int out_dim, int in_dim) {
+    return out_dim >= 8 && (size_t)n * out_dim * in_dim >= (size_t)1 << 15;
 }
-static int backward_pays(int n, int out_dim, int in_dim, int act) {
-    const size_t macs = (size_t)n * out_dim * in_dim;
-    return out_dim >= 8 && macs >= (act == TK_ACT_IDENTITY ? 1u << 13 : 1u << 15);
+static int forward_pays(int n, int out_dim, int in_dim) {
+    if (!worth_the_trip(n, out_dim, in_dim)) return 0;
+    return out_dim >= 16 ? n >= 8 : n >= 32 && (size_t)n * out_dim * in_dim >= (size_t)1 << 16;
 }
 
 static int least(int a, int b) { return a < b ? a : b; }
@@ -179,7 +177,7 @@ int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
 int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
                            const float *dY, float *dW, float *db, float *dX,
                            int n, int out_dim, int in_dim, int act) {
-    if (!backward_pays(n, out_dim, in_dim, act) || !have_unit()) return 0;
+    if (!worth_the_trip(n, out_dim, in_dim) || !have_unit()) return 0;
     _Alignas(128) float dZt[TK_SME_KC * TK_SME_NR];
     const int nc = least(n, TK_SME_NC);
     float *slope = NULL;
