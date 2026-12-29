@@ -1335,6 +1335,28 @@ XOR in bfloat16 without an fp32 master weight copy; on float32/tekin32 it is a
 no-op. It is the same mechanism used for FP8 weight updates on
 Hopper/Blackwell.
 
+**Error feedback, measured and not adopted.** What rounding drops from an update could
+be kept and added to the next one (Seide et al., 2014) in place of a random decision.
+Accuracy of a 784-128-10 network on 20,000 MNIST digits after 4 epochs, lr 0.1, three
+seeds (a numpy model of the storage types):
+
+| weights | nearest | stochastic | error feedback |
+|---|---:|---:|---:|
+| tekin8 | 87.60 % | 94.40 % | 94.55 % |
+| fp8 E5M2 | 82.03 % | 93.97 % | 94.55 % |
+| bfloat16 | 94.35 % | 94.61 % | 94.56 % |
+
+float32 gets 94.54 %. Error feedback matches it because the narrow weight and its
+remainder together *are* a float32 weight, and they take the memory of one and more.
+Whoever has that memory can keep float32 weights; stochastic rounding is for those who
+do not, and costs 0.1 to 0.6 points.
+
+**Backward in place, not adopted.** Writing dX over X would save the input gradients.
+Placing the buffers of a model in one block (mantissa-nn, `share_scratch`) gets 7 to
+13 MiB of that back without a second set of functions here. The copy of dY that the
+conv backward pass used to make for the whole batch is one image long on the matrix
+unit.
+
 The **plain (non-SR) bf16 update** has a NEON fast path on arm64: the scalar
 loop pays a `tk_float_to_bf16` call per weight — the requantizing store, not
 the FMA, dominates. The kernel widens with a shift, updates with a fused
