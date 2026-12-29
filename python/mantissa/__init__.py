@@ -305,6 +305,16 @@ class Mantissa:
             _f32p, _f32p, _f32p, _f32p, _f32p,    # W, H, dH, dZ, dX (or NULL)
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ]
+        self._lib.tk_gru_forward_f32.restype = None
+        self._lib.tk_gru_forward_f32.argtypes = [
+            _f32p, _f32p, _f32p, _f32p, _f32p, _f32p, _f32p,   # W, U, b, X, S, A, B
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # steps, n, d, u
+        ]
+        self._lib.tk_gru_backward_f32.restype = ctypes.c_int
+        self._lib.tk_gru_backward_f32.argtypes = [
+            _f32p, _f32p, _f32p, _f32p, _f32p,                 # U, S, dH, A, B
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
         self._lib.tk_embedding_backward_f32.restype = ctypes.c_int
         self._lib.tk_embedding_backward_f32.argtypes = [
             _i32p, _f32p, _f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -954,6 +964,25 @@ class Session:
                 steps, n, d, u):
             raise MemoryError("rnn_backward")
         return dZ
+
+    def gru_forward(self, W, U, b, X, S, A, B, steps, n, d, u):
+        """A gated recurrent unit over all steps, see rnn.h. S[0] is the state to
+        start from, S[1:] receives the others; A and B are for gru_backward."""
+        self._lib.tk_gru_forward_f32(
+            self._fp(W, 3 * u * d, "W"), self._fp(U, 3 * u * u, "U"),
+            self._fp(b, 3 * u, "b"), self._fp(X, steps * n * d, "X"),
+            self._fp(S, (steps + 1) * n * u, "S"), self._fp(A, 3 * steps * n * u, "A"),
+            self._fp(B, 3 * steps * n * u, "B"), steps, n, d, u)
+        return S
+
+    def gru_backward(self, U, S, dH, A, B, steps, n, u):
+        """Backpropagation through time. A and B become the gradients of X W^T + b
+        and of S[:-1] U^T."""
+        if not self._lib.tk_gru_backward_f32(
+                self._fp(U, 3 * u * u, "U"), self._fp(S, (steps + 1) * n * u, "S"),
+                self._fp(dH, steps * n * u, "dH"), self._fp(A, 3 * steps * n * u, "A"),
+                self._fp(B, 3 * steps * n * u, "B"), steps, n, u):
+            raise MemoryError("gru_backward")
 
     def embedding_backward(self, ids, dY, dW, n, rows, dim):
         """dW[ids[i]] += dY[i], starting from zeros."""

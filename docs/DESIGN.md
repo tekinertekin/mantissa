@@ -413,6 +413,12 @@ that once per sequence cuts a step from 14.2 to 9.2 µs forward and from 9.3 to 
 backward (32 samples, 256 units). A single step of a single sample does not repay it
 and takes the ordinary dense path.
 
+The gated recurrent unit has six products per step, three with the input and three with
+the state. The three with the input are known for the whole sequence beforehand and run
+as one batch over all steps; the three with the state are one product with the weights
+stacked, once per step. That needs the reset gate behind the product, `r · (U h)`, and
+not inside, `U (r · h)`: the form of cuDNN and PyTorch, and the reason they chose it.
+
 ### The conv path: the batch is one GEMM
 
 The first conv implementation was per-sample: im2col one sample's patch

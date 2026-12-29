@@ -11,6 +11,8 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 - `tk_conv2d_predict_f32` (`conv2d_predict` in a Python `Session`): the forward pass
   for predictions. On an M4 it uses both matrix units and takes 0.78 to 0.90 of the
   time of `tk_conv2d_forward_f32`, bit for bit the same.
+- `tk_gru_forward_f32` and `tk_gru_backward_f32` (`rnn.h`): a gated recurrent unit over
+  a whole sequence, for mantissa-gru.
 - `prepare_int8` (`int8.h`): dense layers for inference with INT8 weights, one scale per
   row, in every build. On the demo model as accurate as float32 (91.36%); on large
   layers 2 to 3 times as fast as bfloat16 and 10 times as tekin8 on an M4 core.

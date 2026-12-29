@@ -433,7 +433,8 @@ That is the whole reason the technique exists.
 Each sets a default; the runtime `tk_optim` / dropout calls override per layer.
 Back-propagation covers the dense layer (the shared primitive) and, since
 v0.2.1, the conv/pool family (`conv.h`, float32 — see the roadmap section);
-`rnn.h` has the tanh recurrence, forward and backward through time.
+`rnn.h` has the tanh recurrence and the gated recurrent unit, forward and backward
+through time.
 
 ## Zero-config
 
