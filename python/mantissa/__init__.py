@@ -744,9 +744,12 @@ class Session:
         return p
 
     def _fp(self, arr, n: int, name: str):
-        p = self._memo_get(self._fmemo, arr, n, name)
-        if p is not None:
-            return p
+        # the hit of _memo_get, written out: this runs several times per layer and
+        # step, and the extra call is 3% of training a small network
+        hit = self._fmemo.get(id(arr))
+        if hit is not None and hit[0]() is arr and arr.size == n:
+            return hit[1]
+        self._memo_get(self._fmemo, arr, n, name)     # known, but another length: raises
         _bind_c_float(arr, n, name)           # validation (raises on misuse)
         if not isinstance(arr, _np.ndarray):  # array('f'): valid but unmemoized
             return _bind_c_float(arr, n, name)
