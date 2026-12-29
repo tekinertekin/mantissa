@@ -272,6 +272,17 @@ Hence `TK_MT_FULL_DENSE` = 2^24 (halved for backward, which makes two passes),
 `TK_MT_FULL_GEMV` = 2^22 and `TK_MT_FULL_CONV` = 2^21. They come from one
 machine; a pool of four threads or fewer never reaches them.
 
+### The batched dense head
+
+`tk_linear_forward_batch_f32` runs four rows of `W` against **two samples** at a
+time (`tk__dot4x2_f32`). Each of the eight dot products keeps the accumulators and
+the tail it had in the one-sample kernel, so the bits are the same; a load of `W`
+now feeds two samples and sixteen FMA chains are in flight instead of eight. That
+does not contradict the "four chains per row" rejection below: there one `x` meets
+a matrix streaming from memory, here both operands sit in L1. Time against the
+one-sample kernel, M4, paired medians: 0.73 (32×128×3136), 0.75 (1024×200×300),
+0.80 (222×120×400), 0.91 (32×200×300), 1.00 (32×84×120 and a batch of one).
+
 ### The conv path: the batch is one GEMM
 
 The first conv implementation was per-sample: im2col one sample's patch

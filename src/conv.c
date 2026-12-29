@@ -106,6 +106,52 @@ static void tk__dot4_f32(const float *restrict W, int in,
     out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
 }
 
+#if defined(__aarch64__)
+/* The same four rows against two samples at once. Each of the eight dot products
+ * keeps tk__dot4_f32's own pair of accumulators and its tail, so the bits are
+ * the same; what changes is that a load of W now feeds two samples, and sixteen
+ * chains are in flight where there were eight. */
+static void tk__dot4x2_f32(const float *restrict W, int in,
+                           const float *restrict x, const float *restrict y,
+                           float *restrict outx, float *restrict outy) {
+    const float *restrict w0 = W, *restrict w1 = W + in,
+                *restrict w2 = W + 2 * in, *restrict w3 = W + 3 * in;
+    float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
+    float32x4_t b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+    float32x4_t c0 = a0, c1 = a0, c2 = a0, c3 = a0;
+    float32x4_t d0 = a0, d1 = a0, d2 = a0, d3 = a0;
+    int i = 0;
+    for (; i + 8 <= in; i += 8) {
+        const float32x4_t x0 = vld1q_f32(x + i), x1 = vld1q_f32(x + i + 4);
+        const float32x4_t y0 = vld1q_f32(y + i), y1 = vld1q_f32(y + i + 4);
+        float32x4_t lo, hi;
+        lo = vld1q_f32(w0 + i); hi = vld1q_f32(w0 + i + 4);
+        a0 = vfmaq_f32(a0, lo, x0); b0 = vfmaq_f32(b0, hi, x1);
+        c0 = vfmaq_f32(c0, lo, y0); d0 = vfmaq_f32(d0, hi, y1);
+        lo = vld1q_f32(w1 + i); hi = vld1q_f32(w1 + i + 4);
+        a1 = vfmaq_f32(a1, lo, x0); b1 = vfmaq_f32(b1, hi, x1);
+        c1 = vfmaq_f32(c1, lo, y0); d1 = vfmaq_f32(d1, hi, y1);
+        lo = vld1q_f32(w2 + i); hi = vld1q_f32(w2 + i + 4);
+        a2 = vfmaq_f32(a2, lo, x0); b2 = vfmaq_f32(b2, hi, x1);
+        c2 = vfmaq_f32(c2, lo, y0); d2 = vfmaq_f32(d2, hi, y1);
+        lo = vld1q_f32(w3 + i); hi = vld1q_f32(w3 + i + 4);
+        a3 = vfmaq_f32(a3, lo, x0); b3 = vfmaq_f32(b3, hi, x1);
+        c3 = vfmaq_f32(c3, lo, y0); d3 = vfmaq_f32(d3, hi, y1);
+    }
+    float s0 = vaddvq_f32(vaddq_f32(a0, b0)), s1 = vaddvq_f32(vaddq_f32(a1, b1));
+    float s2 = vaddvq_f32(vaddq_f32(a2, b2)), s3 = vaddvq_f32(vaddq_f32(a3, b3));
+    float t0 = vaddvq_f32(vaddq_f32(c0, d0)), t1 = vaddvq_f32(vaddq_f32(c1, d1));
+    float t2 = vaddvq_f32(vaddq_f32(c2, d2)), t3 = vaddvq_f32(vaddq_f32(c3, d3));
+    for (; i < in; i++) {
+        const float xi = x[i], yi = y[i];
+        s0 += w0[i] * xi; s1 += w1[i] * xi; s2 += w2[i] * xi; s3 += w3[i] * xi;
+        t0 += w0[i] * yi; t1 += w1[i] * yi; t2 += w2[i] * yi; t3 += w3[i] * yi;
+    }
+    outx[0] = s0; outx[1] = s1; outx[2] = s2; outx[3] = s3;
+    outy[0] = t0; outy[1] = t1; outy[2] = t2; outy[3] = t3;
+}
+#endif
+
 /* Single-row f32 dot, for layers with fewer than four outputs. */
 static float tk__dot1_f32(const float *restrict w, const float *restrict x,
                           int in) {
@@ -1460,6 +1506,43 @@ void tk_maxpool2d_backward_f32(const float *dY, const int32_t *argmax,
 
 /* --- batched float32 dense head ------------------------------------------ */
 
+/* One sample's four sums -> Z and Y, keeping only rows from `first` on. */
+static inline void linb_fwd_store(const float r[4], const float *restrict bias,
+                                  float *restrict Z, float *restrict Y,
+                                  size_t at, int row, int first,
+                                  tk_activation_t act) {
+    for (int k = first; k < 4; k++) {
+        const float z = r[k] + (bias ? bias[row + k] : 0.0f);
+        if (Z) Z[at + row + k] = z;
+        Y[at + row + k] = tk_act_scalar(z, act);
+    }
+}
+
+/* Rows [row, row+4) against every sample; rows before `first` are recomputed
+ * but not stored (see the leftover case below). */
+static void linb_fwd_rows4(const float *restrict W, const float *restrict X,
+                           const float *restrict bias,
+                           float *restrict Z, float *restrict Y,
+                           int row, int first, int n, int out_dim, int in_dim,
+                           tk_activation_t act) {
+    const float *restrict w = W + (size_t)row * in_dim;
+    int s = 0;
+#if defined(__aarch64__)
+    for (; s + 2 <= n; s += 2) {
+        float r[4], q[4];
+        tk__dot4x2_f32(w, in_dim, X + (size_t)s * in_dim,
+                       X + (size_t)(s + 1) * in_dim, r, q);
+        linb_fwd_store(r, bias, Z, Y, (size_t)s * out_dim, row, first, act);
+        linb_fwd_store(q, bias, Z, Y, (size_t)(s + 1) * out_dim, row, first, act);
+    }
+#endif
+    for (; s < n; s++) {
+        float r[4];
+        tk__dot4_f32(w, in_dim, X + (size_t)s * in_dim, r);
+        linb_fwd_store(r, bias, Z, Y, (size_t)s * out_dim, row, first, act);
+    }
+}
+
 /* Rows [o0, o1) against all samples; sample-inner keeps the 4-row W block hot
  * in L1 across the batch, the gemm_range argument from ops.c. */
 static void linb_fwd_range(const float *restrict W, const float *restrict X,
@@ -1468,33 +1551,14 @@ static void linb_fwd_range(const float *restrict W, const float *restrict X,
                            int o0, int o1, int n, int out_dim, int in_dim,
                            tk_activation_t act) {
     int o = o0;
-    for (; o + 4 <= o1; o += 4) {
-        for (int s = 0; s < n; s++) {
-            float r[4];
-            tk__dot4_f32(W + (size_t)o * in_dim, in_dim,
-                         X + (size_t)s * in_dim, r);
-            for (int k = 0; k < 4; k++) {
-                const float z = r[k] + (bias ? bias[o + k] : 0.0f);
-                if (Z) Z[(size_t)s * out_dim + o + k] = z;
-                Y[(size_t)s * out_dim + o + k] = tk_act_scalar(z, act);
-            }
-        }
-    }
+    for (; o + 4 <= o1; o += 4)
+        linb_fwd_rows4(W, X, bias, Z, Y, o, 0, n, out_dim, in_dim, act);
     /* 1..3 rows left: compute the four rows ending at o1 and store the new
      * ones. The 4-row kernel is several times faster than a single-row dot, and
      * a row's result does not depend on where a thread's range ended. */
     if (o < o1 && o1 >= 4) {
-        const int st = o1 - 4;
-        for (int s = 0; s < n; s++) {
-            float r[4];
-            tk__dot4_f32(W + (size_t)st * in_dim, in_dim,
-                         X + (size_t)s * in_dim, r);
-            for (int k = o - st; k < 4; k++) {
-                const float z = r[k] + (bias ? bias[st + k] : 0.0f);
-                if (Z) Z[(size_t)s * out_dim + st + k] = z;
-                Y[(size_t)s * out_dim + st + k] = tk_act_scalar(z, act);
-            }
-        }
+        const int row = o1 - 4;
+        linb_fwd_rows4(W, X, bias, Z, Y, row, o - row, n, out_dim, in_dim, act);
         return;
     }
     for (; o < o1; o++) {                         /* fewer than four outputs */
