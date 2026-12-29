@@ -139,12 +139,12 @@ bfloat16 (`make bench` / `make benchbp`):
 
 | | value |
 |---|---|
-| forward pass (10 threads) | **0.10 ms** (~83 GFLOP/s) |
-| forward pass (1 thread) | **0.35 ms** (~29 GFLOP/s) |
+| forward pass (10 threads) | **0.055 ms** (~153 GFLOP/s) |
+| forward pass (1 thread) | **0.13 ms** (~66 GFLOP/s) |
 | backward pass (10 threads) | **0.33 ms** (~39 GFLOP/s) |
 | backward pass (1 thread) | **1.01 ms** (~12 GFLOP/s) |
 | weight memory | **8 MB** — half of float32 |
-| `relu` over 4M values | **0.41 ms** |
+| `relu` over 4M values | **0.33 ms** |
 
 Forward *and* backward use explicit NEON kernels (bfloat16 leads — half the
 bytes, same FMAs) and a persistent thread pool that splits rows across cores for
@@ -245,11 +245,11 @@ beats reconstructing it arithmetically. Native FP8 hardware would close the
 remaining gap; see [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
 On top, a **thread pool** splits the output rows across cores for large layers,
-both forward and backward (the per-kernel numbers above are single-thread):
+both forward and backward:
 
 | bfloat16 (2048×2048) | 1 thread | 10 threads |
 |---|:--:|:--:|
-| forward GFLOP/s  | ~29 | **~83** (2.9×) |
+| forward GFLOP/s  | ~66 | **~153** (2.3×) |
 | backward GFLOP/s | ~12 | **~39** (3.1×) |
 
 Scaling is sub-linear because GEMV does only ~2 FLOPs per byte, so it saturates
@@ -268,7 +268,7 @@ mid-sized ones use four threads rather than waking every core; set
 | tekin8   | 3.04 |  4.14 |  321 |
 
 **Activation dispatch** (4M elements): a per-element `switch` beats a resolved
-function pointer ~7× for `relu` and ~1.5× for `sigmoid` on Apple Silicon —
+function pointer ~10× for `relu` and ~4.4× for `sigmoid` on Apple Silicon —
 on the x86 CI runner the gap shrinks to ≤1.2× (parity on some cases), so the
 win is real but platform-dependent. The inline `switch`
 vectorizes (`relu` compiles to one compare and one select per lane); an indirect call per
@@ -301,40 +301,41 @@ the output, the gradient of the weights and the gradient of the input. A convolu
 is one too: neighbouring output pixels need neighbouring input pixels, so 16 of them
 are computed together, straight from the image.
 
-**What it brings.** Time per call against mantissa's own NEON kernels, batch of 32:
+**What it brings.** Time per call against mantissa's own NEON kernels, batch of 32,
+with other work between the calls as in training:
 
 | layer | forward | backward |
 |---|:-:|:-:|
-| 784 → 64, one thread each | **5.4× faster** | **8.0× faster** |
-| 320 → 256, one thread each | **7.7× faster** | **9.6× faster** |
-| 784 → 64, against NEON on 10 threads | **3.2× faster** | **3.7× faster** |
-| 320 → 256, against NEON on 10 threads | **3.3× faster** | **3.4× faster** |
-| 32 channels of 28×28, 32 filters of 3×3, against NEON on 10 threads | **2.8× faster** | **3.3× faster** |
+| 784 → 64, one thread each | **3.8× faster** | **6.2× faster** |
+| 320 → 256, one thread each | **5.3× faster** | **9.4× faster** |
+| 784 → 64, against NEON on 10 threads | **2.4× faster** | **3.1× faster** |
+| 320 → 256, against NEON on 10 threads | **2.4× faster** | **3.9× faster** |
+| 6 channels of 14×14, 16 filters of 5×5, against NEON on 10 threads | **3.1× faster** | **1.9× faster** |
+| 32 channels of 28×28, 32 filters of 3×3, against NEON on 10 threads | **3.3× faster** | **3.9× faster** |
 
 And whole training runs, where there is more to do than multiply:
 
 | training | NEON | matrix unit | |
 |---|--:|--:|:-:|
-| higgsml, 30 → 300 → 200 → 100 → 2 | 136 ms | 56 ms | **2.4×** |
-| mnist_flat, 784 → 64 → 32 → 10 | 32 ms | 19 ms | **1.7×** |
-| character RNN, 256 units | 1.40 s | 0.87 s | **1.6×** |
-| LeNet-5 | 159 ms | 115 ms | **1.4×** |
-| Mini-VGG | 1.87 s | 0.72 s | **2.6×** |
-| convolutional auto-encoder | 3.24 s | 1.99 s | **1.6×** |
-
-The RNN then spent much of its time in `tanh`, so exp and tanh were rewritten to
-vectorize as well; with that it takes 0.53 s.
+| higgsml, 30 → 300 → 200 → 100 → 2 | 129 ms | 45 ms | **2.8×** |
+| mnist_flat, 784 → 64 → 32 → 10 | 31 ms | 16 ms | **1.9×** |
+| character RNN, 256 units | 0.72 s | 0.18 s | **4.0×** |
+| LeNet-5 | 160 ms | 82 ms | **2.0×** |
+| Mini-VGG | 2.33 s | 0.84 s | **2.8×** |
+| convolutional auto-encoder | 3.33 s | 1.49 s | **2.2×** |
 
 **When it is used.** There is nothing to configure. The library asks the CPU once, and
-uses the unit for the batched dense and convolution calls
-(`linear_forward_batch`, `conv2d_forward` and their backward passes in a Python
-`Session`) from about 32,000 multiplications per call. Below that, carrying the data there and back costs
-more than it saves. One thread fills the unit, so these calls do not wake the thread
-pool.
+uses the unit for the batched dense, convolution and recurrence calls
+(`linear_forward_batch`, `conv2d_forward`, `rnn_forward` and their backward passes in a
+Python `Session`). Very small jobs stay on the cores, because carrying the data there
+and back costs more than it saves: below about 4,000 multiplications for a
+convolution, 8,000 for a dense backward pass and 32,000 for a dense forward pass. One
+thread fills the unit, so these calls do not wake the thread pool.
 
-**What it does not do.** Convolutions with a stride or with very few taps, the narrow
-storage formats and single-sample dense layers still run on NEON. SME is compiled in on Apple only, because no other processor
-that has it has been tested; every other machine uses the kernels it always did.
+**What it does not do.** Convolutions with a stride, the narrow storage formats and
+single-sample dense layers still run on NEON. SME is compiled in on Apple only,
+because no other processor that has it has been tested; every other machine uses the
+kernels it always did.
 Results agree with NEON to about 1e-6, not bit for bit. `MANTISSA_SME=0` in the
 environment turns the unit off, to compare or to reproduce older numbers. To see
 whether a Mac has it:
@@ -425,7 +426,7 @@ That is the whole reason the technique exists.
 Each sets a default; the runtime `tk_optim` / dropout calls override per layer.
 Back-propagation covers the dense layer (the shared primitive) and, since
 v0.2.1, the conv/pool family (`conv.h`, float32 — see the roadmap section);
-recurrent backward reuses the same pieces later.
+`rnn.h` has the tanh recurrence, forward and backward through time.
 
 ## Zero-config
 
@@ -536,15 +537,17 @@ GEMM convolution, max pooling with argmax scatter, a batched dense head, fused
 softmax-cross-entropy and plain-f32 SGD — the full CNN training family,
 gradient-checked (`make testconv`) and benched at LeNet-5/VGG shapes
 (`make benchconv`; VGG 64→64@3×3 forward ~470 GFLOP/s threaded on M4). This
-family is deliberately pure float32; narrow-storage conv stays on the roadmap. Recurrent backward
-will reuse the same gradient and optimizer pieces.
+family is deliberately pure float32; narrow-storage conv stays on the roadmap. The tanh
+recurrence of [mantissa-rnn](https://github.com/tekinertekin/mantissa-rnn) (`rnn.h`)
+is built from the same dense pieces.
 
 ## Project layout
 
 ```
-include/   config, dtypes + conversions, activations, ops, loss, backprop, conv, pool
+include/   config, dtypes + conversions, activations, ops, loss, backprop, conv, rnn
 src/       implementations (conv.c: the float32 CNN family — conv2d, maxpool, softmax-xent;
-           sme.c: dense and conv layers on the M4's matrix unit)
+           sme.c: dense and conv layers on the M4's matrix unit; rnn.c: a recurrence
+           over a whole sequence)
 tests/     forward round-trip checks (7 formats) + backprop & conv gradient checks
 examples/  perceptron, mixed-MLP, XOR training
 bench/     GEMV + activation-dispatch benchmark, conv shapes (benchconv)

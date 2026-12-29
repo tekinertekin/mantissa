@@ -66,9 +66,9 @@ shapes that the downstream packages actually train.
 
 **The matrix unit of the M4** (Arm SME2)
 
-- Batched float32 dense layers above a certain size run on it: 3 to 10 times faster
-  than the NEON kernels, on one thread. So do convolutions with stride 1, about 3 times
-  faster than NEON on ten threads. Nothing to configure; other machines and small
+- Batched float32 dense layers above a certain size run on it: 4 to 9 times faster than
+  the NEON kernels, on one thread. So do convolutions with stride 1, 2 to 4 times
+  faster than NEON on ten threads, and recurrences. Nothing to configure; other machines and small
   layers use the NEON or AVX2 kernels as before. `MANTISSA_SME=0` turns it off.
 - `tanh`, `sigmoid`, `gelu` and the softmax use an exp and tanh of our own that
   vectorize, 7 times faster and within 2.5 ulp. Results move in the last digits.
