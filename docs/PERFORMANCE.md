@@ -141,6 +141,23 @@ The error is relative to the float32 result, on random normal weights and inputs
 row-scaled path also keeps the input in float32, which is where part of its lead comes
 from. Why it can match the blocks is in DESIGN.md §4.
 
+### INT8
+
+`int8.c` keeps weights as bytes with one float32 scale per row and quantizes the input
+the same way. ARM's dot-product instruction multiplies and adds sixteen pairs of bytes
+at once; no format that has to be widened to float32 first comes close. One M4 core,
+best of 500 calls from Python, error relative to the float32 result:
+
+| layer | bfloat16 | tekin8 | tekin8, scaled rows | **INT8** |
+|---|---:|---:|---:|---:|
+| 10×784 | 4.9 µs, 0.003 | 5.9 µs, 0.064 | 5.1 µs, 0.026 | **4.1 µs**, 0.017 |
+| 256×256 | 6.3 µs, 0.002 | 15.7 µs, 0.037 | 13.5 µs, 0.025 | **4.9 µs**, 0.009 |
+| 1024×1024 | 38 µs, 0.002 | 189 µs, 0.039 | 155 µs, 0.028 | **17 µs**, 0.011 |
+| 2048×2048 | 177 µs, 0.002 | 741 µs, 0.037 | 607 µs, 0.027 | **57 µs**, 0.012 |
+
+About 4 µs of each call are Python's. Processors without the instruction take a plain
+C loop, which is correct but not measured here.
+
 ### Per block
 
 A narrow format's exponent range, not its mantissa, is what breaks 4-bit

@@ -11,6 +11,9 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 - `tk_conv2d_predict_f32` (`conv2d_predict` in a Python `Session`): the forward pass
   for predictions. On an M4 it uses both matrix units and takes 0.78 to 0.90 of the
   time of `tk_conv2d_forward_f32`, bit for bit the same.
+- `prepare_int8` (`int8.h`): dense layers for inference with INT8 weights, one scale per
+  row, in every build. On the demo model as accurate as float32 (91.36%); on large
+  layers 2 to 3 times as fast as bfloat16 and 10 times as tekin8 on an M4 core.
 - `prepare_rows` (`tk_quantize_rows`, `tk_linear_forward_rows`): narrow weights with one
   float32 scale per row and a float32 input. fp4 comes as close to float32 as with
   block scales, with a third less output error, at the speed of no scales.

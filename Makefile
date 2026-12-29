@@ -35,7 +35,7 @@ ifeq ($(LTO),1)
     LDFLAGS += -flto
 endif
 
-SRC     := src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c src/conv.c src/sme.c src/rnn.c
+SRC     := src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c src/conv.c src/sme.c src/rnn.c src/int8.c
 BUILD   := build
 
 UNAME_S := $(shell uname -s)
@@ -45,7 +45,7 @@ else
     LIBEXT := so
 endif
 
-.PHONY: test testbp testconv testedge testrnn testsimd testpool lib dist example mlp train evolve bench benchbp benchconv vecreport clean
+.PHONY: test testbp testconv testedge testrnn testint8 testsimd testpool lib dist example mlp train evolve bench benchbp benchconv vecreport clean
 
 test: $(SRC) tests/test_dtypes.c
 	@mkdir -p $(BUILD)
@@ -123,6 +123,11 @@ testedge: $(SRC) tests/test_edges.c
 	@./$(BUILD)/test_edges
 
 # The recurrence and the embedding gradient against float64 references.
+testint8: $(SRC) tests/test_int8.c
+	@mkdir -p $(BUILD)
+	$(CC) $(F32FLAGS) -o $(BUILD)/test_int8 $^ $(LDFLAGS)
+	@./$(BUILD)/test_int8
+
 testrnn: $(SRC) tests/test_rnn.c
 	@mkdir -p $(BUILD)
 	$(CC) $(F32FLAGS) -o $(BUILD)/test_rnn $^ $(LDFLAGS)

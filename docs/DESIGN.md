@@ -1269,6 +1269,12 @@ of reimplementing the numerics.
 
   Clipping peaks of up to 7 in the block path was the cheapest candidate and changes
   nothing that can be seen, so blocks stay as the standard describes them.
+- **INT8** (`int8.c`; symmetric, per row, Krishnamoorthi 2018) — evenly spaced codes.
+  Weights with a scale of their own fill the range, and there an even grid has less
+  error than E4M3, which spends 62% of its codes on values below 1/64 of the peak. It is
+  a set of functions and not an eighth storage type: it is for inference only, and a
+  library built for any type can use it. Sums are exact 32-bit integers, so the result
+  does not depend on how rows are shared between threads.
 - **NVFP4** — NVIDIA Blackwell (2024 hardware): 16-element blocks, an FP8 E4M3
   block scale plus a per-tensor FP32 scalar; LLMs pretrained at 4 bits per
   "Pretraining LLMs with NVFP4" (NVIDIA, arXiv:2509.25149, 2025).

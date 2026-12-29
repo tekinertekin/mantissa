@@ -49,7 +49,7 @@ jobs:
           gcc -O3 -funroll-loops -ffp-contract=fast -std=c11 -Iinclude \
               -DTK_DTYPE=2 -DTK_BUILD_DLL -shared \
               -o ${{ matrix.asset }} \
-              src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c src/conv.c src/sme.c src/rnn.c
+              src/dtypes.c src/activations.c src/ops.c src/loss.c src/backprop.c src/pool.c src/conv.c src/sme.c src/rnn.c src/int8.c
 
       - uses: actions/upload-artifact@v4
         with:

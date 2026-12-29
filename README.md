@@ -56,6 +56,7 @@ test set — only the storage type changes:
 | fp16 | 1-5-10 | 2 | 15.3 KB | 91.36 % |
 | bfloat16 | 1-8-7 | 2 | 15.3 KB | 91.37 % |
 | fp8 E5M2 | 1-5-2 | 1 | 7.7 KB | 91.26 % |
+| INT8, one scale per row | — | 1 | 7.7 KB | 91.36 % |
 | **tekin8 (fp8 E4M3)** | **1-4-3** | **1** | **7.7 KB** | **91.38 %** |
 | fp4 E2M1 (MXFP4) | 1-2-1 | ½ | 3.8 KB (3.9 with scales) | 80.61 % → **91.16 %** with scales |
 
@@ -69,7 +70,13 @@ weights then give **91.16 %**, 0.2 points below float32, in 3.9 KB instead of 30
 over three training runs the two are 0.06 points apart. It is as fast as no scales at
 all, or faster. `prepare_blocked()` keeps one power-of-two scale per 32 weights
 instead, as the MX standard does (v1.0): the same accuracy here in 4.1 KB, at 1.2 to
-2 times the time. The demo takes `MANTISSA_SCALES=rows` or `blocks`.
+2 times the time. The demo takes `MANTISSA_SCALES=rows`, `blocks` or `int8`.
+
+**For inference at one byte per weight, take INT8.** `prepare_int8()` works in every
+build, whatever its storage type. Against tekin8 on a 1024×1024 layer it has a third of
+the error and runs about 10 times as fast on one M4 core, because the processor
+multiplies bytes directly, while the fp8 formats have to be widened to float32 first.
+What tekin8 has over it is range, which training needs.
 
 **Run it yourself:**
 
@@ -544,10 +551,10 @@ is built from the same dense pieces.
 ## Project layout
 
 ```
-include/   config, dtypes + conversions, activations, ops, loss, backprop, conv, rnn
+include/   config, dtypes + conversions, activations, ops, loss, backprop, conv, rnn, int8
 src/       implementations (conv.c: the float32 CNN family — conv2d, maxpool, softmax-xent;
            sme.c: dense and conv layers on the M4's matrix unit; rnn.c: a recurrence
-           over a whole sequence)
+           over a whole sequence; int8.c: INT8 dense layers for inference)
 tests/     forward round-trip checks (7 formats) + backprop & conv gradient checks
 examples/  perceptron, mixed-MLP, XOR training
 bench/     GEMV + activation-dispatch benchmark, conv shapes (benchconv)

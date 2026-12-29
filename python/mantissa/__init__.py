@@ -148,6 +148,13 @@ class Mantissa:
 
         # MX-style block scaling: one E8M0 exponent per TK_BLOCK elements. This
         # is what makes the 4-bit formats usable -- see prepare_blocked.
+        self._lib.tk_int8_quantize.restype = None
+        self._lib.tk_int8_quantize.argtypes = [
+            _f32p, ctypes.c_void_p, _f32p, ctypes.c_int, ctypes.c_int]
+        self._lib.tk_int8_linear_forward.restype = ctypes.c_int
+        self._lib.tk_int8_linear_forward.argtypes = [      # W, scales, x, bias, y
+            ctypes.c_void_p, _f32p, _f32p, _f32p, _f32p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int]
         self._lib.tk_quantize_rows.restype = None
         self._lib.tk_quantize_rows.argtypes = [
             _f32p, ctypes.c_void_p, _f32p, ctypes.c_int, ctypes.c_int]
@@ -359,6 +366,11 @@ class Mantissa:
         prepare_rows() is as accurate and faster; this is the layout of the MX
         standard."""
         return PreparedBlocked(self._lib, W, out_dim, in_dim, bias)
+
+    def prepare_int8(self, W, out_dim: int, in_dim: int, bias=None) -> "PreparedInt8":
+        """A dense layer for inference with INT8 weights, one scale per row, whatever
+        the library's storage type. A quarter of float32's memory."""
+        return PreparedInt8(self._lib, W, out_dim, in_dim, bias)
 
     def prepare_rows(self, W, out_dim: int, in_dim: int, bias=None) -> "PreparedRows":
         """Like prepare(), but with one float32 scale per row of W, and x and bias left
@@ -1133,6 +1145,35 @@ class Prepared:
         self._lib.tk_linear_forward(self._W, self._xbuf, self._bias, yc,
                                     self.out_dim, self.in_dim, act)
         return list(yc)
+
+class PreparedInt8:
+    """A dense layer with INT8 weights. Construct via Mantissa.prepare_int8()."""
+
+    def __init__(self, lib, W, out_dim: int, in_dim: int, bias=None):
+        self._lib = lib
+        self.out_dim, self.in_dim = out_dim, in_dim
+        Wc, _ = _as_c_float(W, out_dim * in_dim, "W")
+        self._W = (ctypes.c_int8 * (out_dim * in_dim))()
+        self._scales = (ctypes.c_float * out_dim)()
+        lib.tk_int8_quantize(Wc, self._W, self._scales, out_dim, in_dim)
+        self._bias = None
+        if bias is not None:
+            bp, _ = _as_c_float(bias, out_dim, "bias")
+            self._bias = (ctypes.c_float * out_dim)(*bp[:out_dim])   # a snapshot, like W
+
+    def forward(self, x, act: int, out=None):
+        """y = act(W @ x + bias)."""
+        xc, _ = _as_c_float(x, self.in_dim, "x")
+        yc, y_wb = ((ctypes.c_float * self.out_dim)(), None) if out is None \
+            else _as_c_float(out, self.out_dim, "out")
+        if not self._lib.tk_int8_linear_forward(self._W, self._scales, xc, self._bias, yc,
+                                                self.out_dim, self.in_dim, act):
+            raise MemoryError("tk_int8_linear_forward could not allocate scratch")
+        if out is None:
+            return list(yc)
+        if y_wb:
+            y_wb()
+        return out
 
 class PreparedRows:
     """A dense layer whose rows are stored narrow, each with a float32 scale of its

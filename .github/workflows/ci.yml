@@ -31,7 +31,7 @@ jobs:
       - name: Convolution, pooling and softmax gradient checks
         run: make testconv
       - name: Edge cases and thread pool
-        run: make testedge testrnn testpool
+        run: make testedge testrnn testint8 testpool
       # Exercise the -fPIC/-shared build here rather than discovering a broken
       # shared object at release time (release.yml is tag-gated).
       - name: Shared library build
@@ -53,7 +53,7 @@ jobs:
           for d in 0 1 2; do
             make EXTRA=-Werror BUILD=build/werror DTYPE=$d test
           done
-          make EXTRA=-Werror BUILD=build/werror testbp testconv testedge testrnn
+          make EXTRA=-Werror BUILD=build/werror testbp testconv testedge testrnn testint8
       # AUTHORITATIVE x86 SIMD numbers. macOS-arm64 devs can only build the AVX2
       # /F16C kernels under Rosetta, which reports no AVX2/FMA/F16C (SSE4.2 max)
       # and so runs the scalar fallback -- these kernels genuinely execute only

@@ -79,6 +79,7 @@ def main():
     # MANTISSA_SCALES=blocks one per 32 weights (MX v1.0).
     prepare, scaling = {
         "rows": (tk.prepare_rows, "one scale per row"),
+        "int8": (tk.prepare_int8, "int8, one scale per row"),
         "blocks": (tk.prepare_blocked, "one scale per 32 weights"),
     }.get(os.environ.get("MANTISSA_SCALES"), (tk.prepare, "no scales"))
     prep = prepare(W.reshape(-1), OUT, IN, bias)

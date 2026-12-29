@@ -240,6 +240,20 @@ tk_sgd_step(W, dW, out_dim * in_dim, &opt, &rng);   // W -= lr*(dW + reg)
 Worked end-to-end trainer: [`examples/train_xor.c`](../examples/train_xor.c)
 (`make train`). Gradient check: `make testbp`.
 
+## INT8 inference
+
+A trained float32 layer, stored in a quarter of the memory (`int8.h`):
+
+```c
+int8_t *code = malloc(out_dim * in_dim);
+float *scales = malloc(out_dim * sizeof *scales);
+tk_int8_quantize(W, code, scales, out_dim, in_dim);
+tk_int8_linear_forward(code, scales, x, bias, y, out_dim, in_dim, TK_ACT_RELU);
+```
+
+From Python: `layer = tk.prepare_int8(W, out_dim, in_dim, bias)`, then
+`layer.forward(x, act)`.
+
 ## Convolution (CNN primitives)
 
 The conv family (`conv.h`, since v0.2.1) is pure **float32** end to end — no
