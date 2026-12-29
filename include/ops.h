@@ -77,6 +77,24 @@ TK_API void tk_linear_forward_blocked(const tk_scalar_t *restrict W,
                                       int out_dim, int in_dim,
                                       tk_activation_t act);
 
+/* ---- row-scaled path -------------------------------------------------------
+ *
+ * One float32 scale per row of W, chosen for the least squared error. x and bias stay
+ * float32, so the weights are the only thing rounded, and the kernel is a plain dot
+ * product with one multiplication at the end of a row. On fp4 that is as accurate as
+ * the blocks above and several times faster, for 4 bytes a row.
+ *
+ * dst holds rows * TK_PACKED_BYTES(n) bytes, scales `rows` floats. */
+TK_API void tk_quantize_rows(const float *restrict src, tk_scalar_t *restrict dst,
+                             float *restrict scales, int rows, int n);
+TK_API void tk_linear_forward_rows(const tk_scalar_t *restrict W,
+                                   const float *restrict scales,
+                                   const float *restrict x,
+                                   const float *restrict bias,
+                                   float *restrict y,
+                                   int out_dim, int in_dim,
+                                   tk_activation_t act);
+
 /* Same forward pass, but all buffers are plain float32. Each value is quantized
  * through the configured storage type before the multiply, so the caller sees
  * that type's numerical behavior while passing ordinary floats. This is the

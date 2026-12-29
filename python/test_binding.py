@@ -480,7 +480,7 @@ def test_prepared_is_a_snapshot(tk):
     rng = np.random.default_rng(11)
     W, b = (rng.standard_normal(n).astype(np.float32) for n in (6 * 40, 6))
     x = rng.standard_normal(40).astype(np.float32)
-    for make in (tk.prepare, tk.prepare_blocked):
+    for make in (tk.prepare, tk.prepare_blocked, tk.prepare_rows):
         layer = make(W, 6, 40, bias=b.copy())
         live = b.copy()
         other = make(W, 6, 40, bias=live)

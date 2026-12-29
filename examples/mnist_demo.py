@@ -74,11 +74,14 @@ def main():
           f"(final loss {np.mean(losses):.4f})")
 
     # --- inference at the build's storage precision (weights quantized) ---
-    # MANTISSA_BLOCKED=1 switches to MX-style per-block scaling, which is what
-    # the 4-bit formats need: fp4 spans 0.5 to 6, so most of these weights
-    # otherwise quantize to zero.
-    blocked = os.environ.get("MANTISSA_BLOCKED") == "1"
-    prep = (tk.prepare_blocked if blocked else tk.prepare)(W.reshape(-1), OUT, IN, bias)
+    # The 4-bit format needs scales: fp4 spans 0.5 to 6, so most of these weights
+    # otherwise quantize to zero. MANTISSA_SCALES=rows keeps one per output,
+    # MANTISSA_SCALES=blocks one per 32 weights (MX v1.0).
+    prepare, scaling = {
+        "rows": (tk.prepare_rows, "one scale per row"),
+        "blocks": (tk.prepare_blocked, "one scale per 32 weights"),
+    }.get(os.environ.get("MANTISSA_SCALES"), (tk.prepare, "no scales"))
+    prep = prepare(W.reshape(-1), OUT, IN, bias)
     preds = np.empty(NTE, dtype=np.int64)
     t0 = time.time()
     for i in range(NTE):
@@ -88,7 +91,6 @@ def main():
     acc = (preds == yte).mean()
 
     model_kb = OUT * IN * bpp / 1024.0
-    scaling = "per-block (MX, 32)" if blocked else "per-tensor"
     print(f"\n  test accuracy      {acc * 100:.2f}%  on {NTE} images   [{scaling}]")
     print(f"  inference          {NTE / infer_s:,.0f} img/s  ({infer_s * 1e6 / NTE:.1f} us/img)")
     print(f"  model footprint    {model_kb:.1f} KB  ({OUT * IN} params x {bpp} B)")

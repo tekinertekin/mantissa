@@ -1249,6 +1249,26 @@ of reimplementing the numerics.
   span float32's exponent range are left unscaled -- there is nothing for a
   shared exponent to recover, and scaling them underflowed the dot product's
   combined scale factor to zero. Two-per-byte packing is what remains.
+- **One scale per row** (`tk_quantize_rows`; per-channel quantization, Krishnamoorthi
+  2018, arXiv:1806.08342). The rows of a weight matrix are where magnitudes really
+  differ; within a row 32 neighbours have about the spread of the whole row. A block
+  scale is a power of two, so its peak lands anywhere between half the format's
+  maximum and all of it, and on fp4 that costs as much as the finer blocks gain. A
+  free float scale does not have that problem, and it can be searched: letting the
+  largest few weights clip makes the grid finer for the rest. Relative error of fp4
+  weights on the demo model, six seeds, and accuracy against float32 (± 0.16):
+
+  | scale | error | accuracy |
+  |---|---:|---:|
+  | per 32, power of two | 0.118 | −0.10 |
+  | per 32, power of two, peaks up to 7 clip to 6 | 0.115 | −0.11 |
+  | per 32, any float | 0.104 | −0.04 |
+  | per 32, any float, searched | 0.089 | −0.02 |
+  | per row, power of two | 0.154 | −0.09 |
+  | **per row, any float, searched** | **0.118** | **−0.05** |
+
+  Clipping peaks of up to 7 in the block path was the cheapest candidate and changes
+  nothing that can be seen, so blocks stay as the standard describes them.
 - **NVFP4** — NVIDIA Blackwell (2024 hardware): 16-element blocks, an FP8 E4M3
   block scale plus a per-tensor FP32 scalar; LLMs pretrained at 4 bits per
   "Pretraining LLMs with NVFP4" (NVIDIA, arXiv:2509.25149, 2025).

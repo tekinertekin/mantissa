@@ -57,19 +57,19 @@ test set — only the storage type changes:
 | bfloat16 | 1-8-7 | 2 | 15.3 KB | 91.37 % |
 | fp8 E5M2 | 1-5-2 | 1 | 7.7 KB | 91.26 % |
 | **tekin8 (fp8 E4M3)** | **1-4-3** | **1** | **7.7 KB** | **91.38 %** |
-| fp4 E2M1 (MXFP4) | 1-2-1 | ½ | 3.8 KB (4.1 with scales) | 80.61 % → **91.16 %** with block scaling |
+| fp4 E2M1 (MXFP4) | 1-2-1 | ½ | 3.8 KB (3.9 with scales) | 80.61 % → **91.16 %** with scales |
 
 **fp8 holds float32 accuracy at 4× less memory**; the differences down to there are
 a handful of images out of 10,000. fp4 is a step too far for *naïve* post-training
 quantization: its magnitudes run 0.5 to 6, so small weights all turn into zero.
 
-**Per-block scaling fixes that.** With one shared power-of-two scale per 32
-elements (MX v1.0, stored as an E8M0 byte), 4-bit weights give **91.16 %**, 0.2
-points below float32, at 4.1 KB, scales included, instead of 30.6 KB. Pass
-`MANTISSA_BLOCKED=1` to the demo, or use `prepare_blocked()` from Python. It
-costs throughput: the blocked kernel measures 3.4–4.7× slower than the flat one,
-uniformly across storage types, because the scale is applied per block. Use it
-where memory decides and the flat path where speed does.
+**A scale fixes that.** `prepare_rows()` stores every row of the weights with one
+float32 scale, chosen for the least error, and leaves the input in float32. 4-bit
+weights then give **91.16 %**, 0.2 points below float32, in 3.9 KB instead of 30.6;
+over three training runs the two are 0.06 points apart. It is as fast as no scales at
+all, or faster. `prepare_blocked()` keeps one power-of-two scale per 32 weights
+instead, as the MX standard does (v1.0): the same accuracy here in 4.1 KB, at 1.2 to
+2 times the time. The demo takes `MANTISSA_SCALES=rows` or `blocks`.
 
 **Run it yourself:**
 

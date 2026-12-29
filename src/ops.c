@@ -556,6 +556,102 @@ void tk_linear_forward_blocked(const tk_scalar_t *restrict W,
     else       blocked_worker(&c, 0, out_dim, 0);
 }
 
+/* Squared error of a row stored in units of s, sampled so that long rows stay cheap. */
+static float row_error(const float *w, int n, float s) {
+    const int step = n / 4096 + 1;
+    const float inv = 1.0f / s;
+    float e = 0.0f;
+    for (int i = 0; i < n; i += step) {
+        const float d = tk_q(w[i] * inv) * s - w[i];
+        e += d * d;
+    }
+    return e;
+}
+
+/* The peak of a row lands on TK_MAX_MAG, or beyond it where clipping the few largest
+ * weights costs less than the finer grid saves on the others (only fp4 has so few
+ * levels that this happens; the search is short enough to run for every type). */
+static float row_scale(const float *w, int n) {
+    float amax = 0.0f;
+    for (int i = 0; i < n; i++) {
+        const float a = w[i] < 0.0f ? -w[i] : w[i];
+        if (a > amax || isnan(a)) amax = a;
+    }
+    if (!TK_BLOCK_SCALED || amax == 0.0f) return 1.0f;
+    if (!(amax <= 3.4028235e38f)) return amax;               /* nan or inf shows */
+    float best = amax / TK_MAX_MAG;
+    if (best < 1.0e-37f) return 1.0e-37f;                    /* 1/s must be finite */
+    float least = row_error(w, n, best);
+    for (float over = 1.05f; over < 3.5f; over *= 1.05f) {
+        const float s = amax / (TK_MAX_MAG * over), e = row_error(w, n, s);
+        if (s >= 1.0e-37f && e < least) { least = e; best = s; }
+    }
+    return best;
+}
+
+void tk_quantize_rows(const float *restrict src, tk_scalar_t *restrict dst,
+                      float *restrict scales, int rows, int n) {
+    const size_t row = TK_PACKED_BYTES(n);
+    for (int r = 0; r < rows; r++) {
+        const float *w = src + (size_t)r * n;
+        const float s = scales[r] = row_scale(w, n), inv = 1.0f / s;
+        for (int i = 0; i < n; i++)
+            tk_packed_set(dst + r * row, i, TK_FROM_FLOAT(w[i] * inv));
+    }
+}
+
+typedef struct {
+    const tk_scalar_t *W;
+    const float *scales, *x, *bias;
+    float *y;
+    int in_dim;
+    tk_activation_t act;
+} tk_rows_ctx;
+
+static float row_dot(const tk_scalar_t *restrict w, const float *restrict x, int n) {
+    float s = 0.0f;
+    int i = 0;
+#if defined(TK__LD4)
+    float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
+    for (; i + 16 <= n; i += 16) {
+        a = vfmaq_f32(a, TK__LD4_AT(w, i), vld1q_f32(x + i));
+        b = vfmaq_f32(b, TK__LD4_AT(w, i + 4), vld1q_f32(x + i + 4));
+        c = vfmaq_f32(c, TK__LD4_AT(w, i + 8), vld1q_f32(x + i + 8));
+        d = vfmaq_f32(d, TK__LD4_AT(w, i + 12), vld1q_f32(x + i + 12));
+    }
+    s = vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
+#else
+    float sum[16] = { 0.0f };                    /* lanes the compiler can vectorize */
+    for (; i + 16 <= n; i += 16)
+        for (int k = 0; k < 16; k++)
+            sum[k] += TK_TO_FLOAT(tk_packed_get(w, i + k)) * x[i + k];
+    for (int k = 0; k < 16; k++) s += sum[k];
+#endif
+    for (; i < n; i++) s += TK_TO_FLOAT(tk_packed_get(w, i)) * x[i];
+    return s;
+}
+
+static void rows_worker(void *p, int o0, int o1, int worker) {
+    (void)worker;
+    const tk_rows_ctx *c = p;
+    const size_t row = TK_PACKED_BYTES(c->in_dim);
+    for (int o = o0; o < o1; o++) {
+        const float z = c->scales[o] * row_dot(c->W + o * row, c->x, c->in_dim);
+        c->y[o] = tk_act_scalar(z + (c->bias ? c->bias[o] : 0.0f), c->act);
+    }
+}
+
+void tk_linear_forward_rows(const tk_scalar_t *restrict W, const float *restrict scales,
+                            const float *restrict x, const float *restrict bias,
+                            float *restrict y, int out_dim, int in_dim,
+                            tk_activation_t act) {
+    if (out_dim <= 0) return;
+    tk_rows_ctx c = { W, scales, x, bias, y, in_dim, act };
+    const int T = tk_threads_for((size_t)out_dim * in_dim, TK_MT_FULL_GEMV);
+    if (T > 1) tk_parallel_for_n(out_dim, 1, T, rows_worker, &c);
+    else       rows_worker(&c, 0, out_dim, 0);
+}
+
 void tk_quantize(const float *restrict src, tk_scalar_t *restrict dst, int n) {
     for (int i = 0; i < n; i++) dst[i] = TK_FROM_FLOAT(src[i]);
 }

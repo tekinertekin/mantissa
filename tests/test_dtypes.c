@@ -459,6 +459,51 @@ static void test_blocked_accuracy(void) {
     }
 }
 
+/* Every format, sizes around the kernel's 16 and both parities for packed fp4, and
+ * rows of very different magnitude: the scales must bring them all into range. */
+static void test_rows_accuracy(void) {
+    printf("\nrow-scaled forward vs float32:\n");
+    enum { O = 5, MAXI = 131 };
+    static const int widths[] = { 1, 15, 16, 47, 64, MAXI };
+    static float W[O * MAXI], x[MAXI], bias[O]; float y[O], scales[O];
+    static tk_scalar_t Wq[O * MAXI];
+    tk_rng r = tk_rng_seed(0xB105);
+    double worst = 0;
+    int contained = 1;
+    for (size_t t = 0; t < sizeof widths / sizeof *widths; t++) {
+        const int I = widths[t];
+        double err = 0, mag = 0;
+        for (int o = 0; o < O; o++) {
+            const float size = o == 4 ? 0.0f : powf(1000.0f, (float)(o - 1));
+            bias[o] = size * tk_rng_f01(&r);
+            for (int i = 0; i < I; i++) W[o * I + i] = (tk_rng_f01(&r) - 0.5f) * size;
+        }
+        for (int i = 0; i < I; i++) x[i] = tk_rng_f01(&r) - 0.5f;
+        tk_quantize_rows(W, Wq, scales, O, I);
+        tk_linear_forward_rows(Wq, scales, x, bias, y, O, I, TK_ACT_IDENTITY);
+        for (int o = 0; o < O; o++) {
+            double ref = bias[o], nw = 0, nx = 0;
+            for (int i = 0; i < I; i++) {
+                ref += (double)W[o * I + i] * x[i];
+                nw  += (double)W[o * I + i] * W[o * I + i];
+                nx  += (double)x[i] * x[i];
+            }
+            const double size = nw * nx + (double)bias[o] * bias[o];
+            if (size == 0) { contained &= y[o] == 0.0f; continue; }
+            err += (y[o] - ref) * (y[o] - ref) / size; mag += 1;
+        }
+        if (sqrt(err / mag) > worst) worst = sqrt(err / mag);
+        W[0] = NAN;                                  /* row 0 only */
+        tk_quantize_rows(W, Wq, scales, O, I);
+        tk_linear_forward_rows(Wq, scales, x, bias, y, O, I, TK_ACT_IDENTITY);
+        contained &= !isfinite(y[0]) && isfinite(y[1]) && isfinite(y[3]);
+    }
+    const double tol = TK_MANT_BITS >= 7 ? 1e-3 : TK_MANT_BITS >= 3 ? 1e-2
+                     : TK_MANT_BITS == 2 ? 2e-2 : 5e-2;
+    check_ok(worst < tol, "%s error %.2e of |w||x| (limit %.0e)", tk_dtype_name(), worst, tol);
+    check_ok(contained, "a zero row gives zero, a nan weight stays in its row");
+}
+
 /* NaN is intentionally NOT canonical: the encoders force a fixed quiet-NaN
  * pattern regardless of the input payload, so a signaling NaN gets quieted
  * rather than round-tripping bit-exact. */
@@ -690,6 +735,7 @@ int main(void) {
     test_edge_bitpatterns();
     test_all_narrow_patterns();
     test_blocked_accuracy();
+    test_rows_accuracy();
     test_nan_canonicalization();
     test_tie_breaking();
     test_quantize();

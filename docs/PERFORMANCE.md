@@ -123,7 +123,25 @@ fat binaries. CI medians (GitHub ubuntu runner): f32 GEMV 45.8, bf16 50.8, **fp1
 cheaper than the bf16 zext+shift there). FEAT_BF16 and AVX2 paths are picked by
 runtime feature detection, never by a separate build.
 
-## 4b. Block scaling: what it buys and what it costs
+## 4b. Scales: what they buy and what they cost
+
+Two ways to bring small weights into the range of a narrow format, against none, on
+2048×2048 and on the demo's 10×784 (M4, one call from Python):
+
+| storage | scales | 2048×2048 | output error | 10×784 | output error |
+|---|---|---:|---:|---:|---:|
+| fp4 | none | 263 µs | 1.00 | 8.0 µs | 1.00 |
+| fp4 | one per 32 weights | 331 µs | 0.166 | 11.7 µs | 0.224 |
+| fp4 | **one per row** | **270 µs** | **0.111** | **5.5 µs** | **0.132** |
+| tekin8 | none | 242 µs | 0.037 | 5.9 µs | 0.064 |
+| tekin8 | one per 32 weights | 256 µs | 0.036 | 9.2 µs | 0.064 |
+| tekin8 | **one per row** | **192 µs** | **0.026** | **4.9 µs** | **0.026** |
+
+The error is relative to the float32 result, on random normal weights and inputs. The
+row-scaled path also keeps the input in float32, which is where part of its lead comes
+from. Why it can match the blocks is in DESIGN.md §4.
+
+### Per block
 
 A narrow format's exponent range, not its mantissa, is what breaks 4-bit
 inference. fp4's magnitudes run 0.5 to 6, so small weights all quantize to zero
@@ -136,20 +154,9 @@ elements' own units and the two scales are applied once to the finished partial
 sum, in vector form. Reducing per block instead would put a horizontal add every
 32 elements — 64 per row at in=2048, against one for the flat kernel.
 
-It is not free. Measured at 2048×2048 against the flat kernel on the same build:
-
-| dtype | blocked | flat | |
-|---|---:|---:|---|
-| bfloat16 | 31.3 | 107.3 GFLOP/s | 3.4× slower |
-| tekin8 | 10.8 | 49.1 | 4.6× |
-| fp4 | 9.0 | 42.8 | 4.7× |
-
-The penalty is roughly constant across storage types, so it is the block
-structure — a 32-element inner loop, accumulators reset per block, two scales
-per block — and not the narrow read. Read it as a memory feature: block-scaled
-fp4 gives 9.0 GFLOP/s at 4 bits where flat bfloat16 gives 107 at 16, and
-bfloat16 is also more accurate. It earns its place when the model has to fit,
-not when it has to be fast.
+It is not free: a 32-element inner loop, accumulators reset per block, two scales per
+block. (Earlier versions of this page said 3.4 to 4.7 times slower; that compared one
+thread with ten.)
 
 On the block-scaled path fp4 also packs two elements per byte, because that is
 what MXFP4 is. The demo model's weights go from 7840 bytes to 3920, and with the

@@ -148,6 +148,13 @@ class Mantissa:
 
         # MX-style block scaling: one E8M0 exponent per TK_BLOCK elements. This
         # is what makes the 4-bit formats usable -- see prepare_blocked.
+        self._lib.tk_quantize_rows.restype = None
+        self._lib.tk_quantize_rows.argtypes = [
+            _f32p, ctypes.c_void_p, _f32p, ctypes.c_int, ctypes.c_int]
+        self._lib.tk_linear_forward_rows.restype = None
+        self._lib.tk_linear_forward_rows.argtypes = [      # W, scales, x, bias, y
+            ctypes.c_void_p, _f32p, _f32p, _f32p, _f32p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int]
         self._lib.tk_quantize_blocked.restype = None
         self._lib.tk_quantize_blocked.argtypes = [
             _f32p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_int,
@@ -349,11 +356,14 @@ class Mantissa:
         demo model that is 80.6% accuracy against float32's 91.4%. With per-block
         scales the same weights give 91.2%, still at 4 bits each.
 
-        It costs throughput: the blocked kernel measures roughly 3.4-4.7x slower
-        than the flat one, uniformly across storage types, because the scale is
-        applied per block. Use it where memory decides and the flat path where
-        speed does."""
+        prepare_rows() is as accurate and faster; this is the layout of the MX
+        standard."""
         return PreparedBlocked(self._lib, W, out_dim, in_dim, bias)
+
+    def prepare_rows(self, W, out_dim: int, in_dim: int, bias=None) -> "PreparedRows":
+        """Like prepare(), but with one float32 scale per row of W, and x and bias left
+        in float32. On fp4 as accurate as prepare_blocked() and faster."""
+        return PreparedRows(self._lib, W, out_dim, in_dim, bias)
 
     def train_step(self, W, x, target, out_dim: int, in_dim: int,
                    act: int, lr: float, bias=None) -> float:
@@ -1123,6 +1133,37 @@ class Prepared:
         self._lib.tk_linear_forward(self._W, self._xbuf, self._bias, yc,
                                     self.out_dim, self.in_dim, act)
         return list(yc)
+
+class PreparedRows:
+    """A dense layer whose rows are stored narrow, each with a float32 scale of its
+    own. Construct via Mantissa.prepare_rows()."""
+
+    def __init__(self, lib, W, out_dim: int, in_dim: int, bias=None):
+        self._lib = lib
+        self.out_dim, self.in_dim = out_dim, in_dim
+        epb = lib.tk_elems_per_byte()
+        row_bytes = lib.tk_scalar_size() * ((in_dim + epb - 1) // epb)
+        Wc, _ = _as_c_float(W, out_dim * in_dim, "W")
+        self._W = (ctypes.c_char * (row_bytes * out_dim))()
+        self._scales = (ctypes.c_float * out_dim)()
+        lib.tk_quantize_rows(Wc, self._W, self._scales, out_dim, in_dim)
+        self._bias = None
+        if bias is not None:
+            bp, _ = _as_c_float(bias, out_dim, "bias")
+            self._bias = (ctypes.c_float * out_dim)(*bp[:out_dim])   # a snapshot, like W
+
+    def forward(self, x, act: int, out=None):
+        """y = act(W @ x + bias)."""
+        xc, _ = _as_c_float(x, self.in_dim, "x")
+        yc, y_wb = ((ctypes.c_float * self.out_dim)(), None) if out is None \
+            else _as_c_float(out, self.out_dim, "out")
+        self._lib.tk_linear_forward_rows(self._W, self._scales, xc, self._bias, yc,
+                                         self.out_dim, self.in_dim, act)
+        if out is None:
+            return list(yc)
+        if y_wb:
+            y_wb()
+        return out
 
 class PreparedBlocked:
     """A dense layer quantized with MX-style block scaling: TK_BLOCK elements

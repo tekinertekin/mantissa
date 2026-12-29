@@ -11,6 +11,11 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 - `tk_conv2d_predict_f32` (`conv2d_predict` in a Python `Session`): the forward pass
   for predictions. On an M4 it uses both matrix units and takes 0.78 to 0.90 of the
   time of `tk_conv2d_forward_f32`, bit for bit the same.
+- `prepare_rows` (`tk_quantize_rows`, `tk_linear_forward_rows`): narrow weights with one
+  float32 scale per row and a float32 input. fp4 comes as close to float32 as with
+  block scales, with a third less output error, at the speed of no scales.
+- The MNIST demo takes `MANTISSA_SCALES=rows` or `blocks` in place of
+  `MANTISSA_BLOCKED=1`.
 - Dense layers on the matrix unit no longer take 32 KB of stack per call.
 
 ## v0.2.12 — 2026-12-29  (tag `v0.2.12`)
