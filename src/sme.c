@@ -155,9 +155,8 @@ int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
                           float *Z, float *Y, int n, int out_dim, int in_dim, int act) {
     if (!forward_pays(n, out_dim, in_dim) || !have_unit()) return 0;
     const int kc = least(in_dim, TK_SME_KC), nc = least(n, TK_SME_NC);
-    _Alignas(128) float Wt[TK_SME_KC * TK_SME_NR];
-    float *Xt = scratch((size_t)kc * nc);
-    if (!Xt) return 0;
+    float *Xt = scratch((size_t)kc * nc), *Wt = scratch((size_t)kc * TK_SME_NR);
+    if (!Xt || !Wt) { free(Xt); free(Wt); return 0; }
 
     for (int s = 0; s < n; s += nc) {
         const int ns = least(nc, n - s);
@@ -173,6 +172,7 @@ int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
         }
     }
     free(Xt);
+    free(Wt);
 
     for (int s = 0; s < n; s++) {
         float *y = Y + (size_t)s * out_dim;
@@ -205,13 +205,10 @@ int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
                            const float *dY, float *dW, float *db, float *dX,
                            int n, int out_dim, int in_dim, int act) {
     if (!backward_pays(n, out_dim, in_dim) || !have_unit()) return 0;
-    _Alignas(128) float dZt[TK_SME_KC * TK_SME_NR];
     const int nc = least(n, TK_SME_NC);
-    float *slope = NULL;
-    if (act != TK_ACT_IDENTITY) {
-        slope = scratch((size_t)nc * out_dim);
-        if (!slope) return 0;
-    }
+    float *dZt = scratch((size_t)least(out_dim, TK_SME_KC) * TK_SME_NR);
+    float *slope = act != TK_ACT_IDENTITY ? scratch((size_t)nc * out_dim) : NULL;
+    if (!dZt || (!slope && act != TK_ACT_IDENTITY)) { free(dZt); free(slope); return 0; }
     if (db) memset(db, 0, (size_t)out_dim * sizeof(float));
 
     for (int s = 0; s < n; s += nc) {
@@ -239,6 +236,7 @@ int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
             }
         }
     }
+    free(dZt);
     free(slope);
     return 1;
 }
