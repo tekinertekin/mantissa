@@ -29,7 +29,8 @@ References for the standard formats:
 - **fp4 E2M1** — the element type of MXFP4/NVFP4 (OCP Microscaling v1.0, 2023;
   NVIDIA Blackwell). Eight magnitudes `{0,.5,1,1.5,2,3,4,6}`, no inf/nan. Only
   usable inside a block-scaling scheme, which the engine now implements: on its
-  own it scores 12.63% on the MNIST demo, with per-block scales 78.85%.
+  own it scores 80.61% on the MNIST demo, with per-block scales 91.16%, against
+  91.36% for float32.
 
 ### Why bfloat16 beats fp16 for training
 
@@ -1106,7 +1107,7 @@ of reimplementing the numerics.
   types MXFP8 (E4M3/E5M2), MXFP6, MXFP4 (E2M1). mantissa implements the element
   formats and the shared per-block scale: `tk_quantize_blocked` writes one E8M0
   exponent per 32 elements and `tk_linear_forward_blocked` applies it, which is
-  what takes fp4 from 12.63% to 78.85% on the MNIST demo. Elements are packed
+  what takes fp4 from 80.61% to 91.16% on the MNIST demo. Elements are packed
   two per byte there, which is what MXFP4 means and what makes the format
   actually four bits: 3920 weight bytes instead of 7840, plus 250 bytes of
   scales, i.e. 4.26 bits per weight against the 4.25 the format implies. Packing

@@ -126,10 +126,10 @@ runtime feature detection, never by a separate build.
 ## 4b. Block scaling: what it buys and what it costs
 
 A narrow format's exponent range, not its mantissa, is what breaks 4-bit
-inference. fp4's magnitudes run 0.5 to 6, so a weight matrix with std ~0.05
-quantizes almost entirely to zero and the MNIST demo model scores 12.63%. One
+inference. fp4's magnitudes run 0.5 to 6, so small weights all quantize to zero
+and the MNIST demo model scores 80.61%. One
 shared power-of-two scale per 32 elements (MX v1.0, an E8M0 byte) restores it to
-**78.85%**, against 79.57% in float32, with the elements still 4 bits each.
+**91.16%**, against 91.36% in float32, with the elements still 4 bits each.
 
 The kernel keeps the scale out of the inner loop: each block accumulates in the
 elements' own units and the two scales are applied once to the finished partial

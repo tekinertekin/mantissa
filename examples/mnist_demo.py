@@ -24,7 +24,8 @@ from mantissa import Mantissa, IDENTITY
 
 DATA_URL = "https://storage.googleapis.com/tensorflow/tf-keras-datasets/mnist.npz"
 CACHE = os.path.join(_HERE, ".data", "mnist.npz")
-NTR, NTE, IN, OUT, EPOCHS, LR = 20000, 10000, 784, 10, 120, 0.03
+NTR, NTE, IN, OUT = 20000, 10000, 784, 10
+EPOCHS, BATCH, LR = 5, 32, 0.3
 BYTES = {"float32": 4, "fp16": 2, "bfloat16": 2, "tekin32": 4,
          "tekin8": 1, "fp8_e5m2": 1, "fp4_e2m1": 0.5}
 
@@ -52,24 +53,32 @@ def main():
     xtr = np.ascontiguousarray(xtr - mu, dtype=np.float32)
     xte = np.ascontiguousarray(xte - mu, dtype=np.float32)
 
-    # --- train (float32) ---
-    W = np.zeros(OUT * IN, dtype=np.float32)
-    bias = np.zeros(OUT, dtype=np.float32)
-    T = np.zeros((NTR, OUT), dtype=np.float32); T[np.arange(NTR), ytr] = 1.0
-    trn = tk.trainer(W, xtr.reshape(-1), np.ascontiguousarray(T.reshape(-1)),
-                     NTR, OUT, IN, bias)
+    # --- train (float32): softmax regression, shuffled mini-batches ---
+    W, bias = np.zeros((OUT, IN), np.float32), np.zeros(OUT, np.float32)
+    dW, db = np.empty_like(W), np.empty_like(bias)
+    logits, dlogits = np.empty((BATCH, OUT), np.float32), np.empty((BATCH, OUT), np.float32)
+    rng = np.random.default_rng(0)
     t0 = time.time()
     for _ in range(EPOCHS):
-        loss = trn.train_epoch(IDENTITY, LR)
+        losses = []
+        for idx in rng.permutation(NTR).reshape(-1, BATCH):
+            X, y = xtr[idx], ytr[idx].astype(np.int32)
+            tk.linear_forward_batch(W, X, bias, None, logits, BATCH, OUT, IN, IDENTITY)
+            losses.append(tk.softmax_xent(logits, y, dlogits, BATCH, OUT))
+            tk.linear_backward_batch(W, X, logits, dlogits, dW, db, None,
+                                     BATCH, OUT, IN, IDENTITY)
+            tk.sgd_update(W, dW, W.size, LR)
+            tk.sgd_update(bias, db, OUT, LR)
     train_s = time.time() - t0
-    print(f"trained {NTR} images x {EPOCHS} epochs in {train_s:.1f}s  (final mse {loss:.4f})")
+    print(f"trained {NTR} images x {EPOCHS} epochs in {train_s:.1f}s  "
+          f"(final loss {np.mean(losses):.4f})")
 
     # --- inference at the build's storage precision (weights quantized) ---
     # MANTISSA_BLOCKED=1 switches to MX-style per-block scaling, which is what
-    # the 4-bit formats need: fp4 spans 0.5 to 6, so these weights (std ~0.05)
-    # otherwise quantize almost entirely to zero.
+    # the 4-bit formats need: fp4 spans 0.5 to 6, so most of these weights
+    # otherwise quantize to zero.
     blocked = os.environ.get("MANTISSA_BLOCKED") == "1"
-    prep = (tk.prepare_blocked if blocked else tk.prepare)(W, OUT, IN, bias)
+    prep = (tk.prepare_blocked if blocked else tk.prepare)(W.reshape(-1), OUT, IN, bias)
     preds = np.empty(NTE, dtype=np.int64)
     t0 = time.time()
     for i in range(NTE):

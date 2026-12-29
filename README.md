@@ -50,23 +50,21 @@ test set — only the storage type changes:
 
 | storage format | bits (S-E-M) | bytes/param | model size | MNIST test acc |
 |---|---|---:|---:|---:|
-| float32 (baseline) | 1-8-23 | 4 | 30.6 KB | 81.20 % |
-| tekin32 | 1-7-24 | 4 | 30.6 KB | 81.20 % |
-| fp16 | 1-5-10 | 2 | 15.3 KB | 81.20 % |
-| bfloat16 | 1-8-7 | 2 | 15.3 KB | 81.25 % |
-| fp8 E5M2 | 1-5-2 | 1 | 7.7 KB | 81.25 % |
-| **tekin8 (fp8 E4M3)** | **1-4-3** | **1** | **7.7 KB** | **81.10 %** |
-| fp4 E2M1 (MXFP4) | 1-2-1 | ½ | 3.8 KB (4.1 with scales) | 12.63 % → **78.85 %** with block scaling |
+| float32 (baseline) | 1-8-23 | 4 | 30.6 KB | 91.36 % |
+| tekin32 | 1-7-24 | 4 | 30.6 KB | 91.36 % |
+| fp16 | 1-5-10 | 2 | 15.3 KB | 91.36 % |
+| bfloat16 | 1-8-7 | 2 | 15.3 KB | 91.37 % |
+| fp8 E5M2 | 1-5-2 | 1 | 7.7 KB | 91.26 % |
+| **tekin8 (fp8 E4M3)** | **1-4-3** | **1** | **7.7 KB** | **91.38 %** |
+| fp4 E2M1 (MXFP4) | 1-2-1 | ½ | 3.8 KB (4.1 with scales) | 80.61 % → **91.16 %** with block scaling |
 
-**fp8 holds float32 accuracy at 4× less memory** (−0.1 pt); fp16/bf16 are
-effectively lossless at 2×. fp4 is a step too far for *naïve* post-training
-quantization: its magnitudes run 0.5 to 6, so weights with std ~0.05 quantize
-almost entirely to zero.
+**fp8 holds float32 accuracy at 4× less memory**; the differences down to there are
+a handful of images out of 10,000. fp4 is a step too far for *naïve* post-training
+quantization: its magnitudes run 0.5 to 6, so small weights all turn into zero.
 
 **Per-block scaling fixes that.** With one shared power-of-two scale per 32
-elements (MX v1.0, stored as an E8M0 byte), 4-bit weights give **78.85 %**
-against 79.57 % for float32 in the same run (a separate training run from the
-rest of the table) — at 4.1 KB, scales included, instead of 30.6 KB. Pass
+elements (MX v1.0, stored as an E8M0 byte), 4-bit weights give **91.16 %**, 0.2
+points below float32, at 4.1 KB, scales included, instead of 30.6 KB. Pass
 `MANTISSA_BLOCKED=1` to the demo, or use `prepare_blocked()` from Python. It
 costs throughput: the blocked kernel measures 3.4–4.7× slower than the flat one,
 uniformly across storage types, because the scale is applied per block. Use it
@@ -84,8 +82,8 @@ the chosen storage precision (needs only numpy + matplotlib). `MANTISSA_LIB` is
 what selects that build: without it the binding prefers the bundled library,
 which is bfloat16, so `DTYPE=` would appear to have no effect.
 
-<sub>The linear model tops out near 81 %; the point is the **relative** cost of
-each format, not the absolute number. Convolutions currently run in float32, so
+<sub>A linear model tops out near 92 % on MNIST; the point is the **relative** cost
+of each format, not the absolute number. Convolutions currently run in float32, so
 this low-precision story is about the dense/linear engine.</sub>
 
 **How it gets its speed:** see **[docs/PERFORMANCE.md](docs/PERFORMANCE.md)** —

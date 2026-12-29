@@ -35,6 +35,11 @@ shapes that the downstream packages actually train.
   largest entry. In return it no longer depends on the thread count for batches of
   eight or more, except in layers with very many taps.
 
+- **The MNIST demo trains with softmax cross-entropy** on mini-batches and reaches
+  91.36%, in 0.2 s. It used to stall at 79.57%, and the README's table had been
+  measured on yet another model. All of it now comes from one run; fp4 with block
+  scales gives 91.16%.
+
 **Errors instead of silent damage**
 
 - `Session` checks the length on every call, not only when it first sees an array.
