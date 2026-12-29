@@ -134,7 +134,9 @@ static void test_nonfinite(void) {
     check_ok(fabsf(tk_fp4_to_float(tk_float_to_fp4(NAN)))    == 6.0f
           && tk_fp4_to_float(tk_float_to_fp4(INFINITY))      == 6.0f
           && tk_fp4_to_float(tk_float_to_fp4(-INFINITY))     == -6.0f
-          && tk_fp4_to_float(tk_float_to_fp4(100.0f))        == 6.0f,
+          && tk_fp4_to_float(tk_float_to_fp4(100.0f))        == 6.0f
+          && tk_fp4_to_float(tk_float_to_fp4(1e9f))          == 6.0f
+          && tk_fp4_to_float(tk_float_to_fp4(-1e30f))        == -6.0f,
           "fp4 clamps non-finite/overflow to +-6");
 }
 

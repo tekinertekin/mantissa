@@ -60,7 +60,9 @@ tk_fp4_t tk_float_to_fp4(float f) {
     static const float lv[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
     const uint32_t sbit = (signbit(f) ? 1u : 0u) << 3;
     const float af = fabsf(f);
-    if (isnan(af) || isinf(af)) return (tk_fp4_t)(sbit | 7u);           /* no inf/nan: clamp to 6 */
+    /* No inf or nan: clamp to 6. The search below cannot do it for values so
+     * large that af - 0 and af - 6 round to the same float. */
+    if (isnan(af) || af >= 6.0f) return (tk_fp4_t)(sbit | 7u);
     int best = 0; float bd = af;                                        /* |af - 0| */
     for (int i = 1; i < 8; i++) {
         float d = fabsf(af - lv[i]);
