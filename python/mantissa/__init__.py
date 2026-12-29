@@ -344,8 +344,8 @@ class Mantissa:
 
         This is what the 4-bit formats need. fp4 spans 0.5 to 6, so a weight
         matrix with std 0.05 quantizes almost entirely to zero -- on the MNIST
-        demo model that is 14.3% accuracy against float32's 79.6%. With per-block
-        scales the same weights give 78.9%, still at 4 bits each.
+        demo model that is 80.6% accuracy against float32's 91.4%. With per-block
+        scales the same weights give 91.2%, still at 4 bits each.
 
         It costs throughput: the blocked kernel measures roughly 3.4-4.7x slower
         than the flat one, uniformly across storage types, because the scale is

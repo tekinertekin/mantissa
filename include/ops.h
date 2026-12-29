@@ -54,9 +54,9 @@ TK_API void tk_quantize(const float *restrict src, tk_scalar_t *restrict dst, in
  *
  * Quantize with one shared power-of-two scale per TK_BLOCK elements. This is
  * what makes the 4-bit formats usable: fp4 spans 0.5 to 6, so a weight matrix
- * with std 0.05 quantizes almost entirely to zero, and MNIST accuracy collapses
- * from 79.6% to 14.3%. Per-block scaling restores it to 79.2% at the same 4
- * bits per weight.
+ * with std 0.05 quantizes almost entirely to zero. On the MNIST demo accuracy drops
+ * from 91.4% to 80.6%; per-block scaling restores it to 91.2% at the same 4 bits per
+ * weight.
  *
  * scales must hold ceil(n / TK_BLOCK) bytes; each is an E8M0 exponent. */
 TK_API void tk_quantize_blocked(const float *restrict src, tk_scalar_t *restrict dst,
