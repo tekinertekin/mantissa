@@ -137,12 +137,12 @@ static void transpose(const float *S, size_t lds, float *D, size_t ldd,
 /* Below this the NEON kernels win: the operands have to travel to the unit and
  * back. Measured with other work in between, see docs/DESIGN.md. The forward pass
  * also transposes two matrices, and with few outputs most of a tile stays empty. */
-static int worth_the_trip(int n, int out_dim, int in_dim) {
-    return out_dim >= 8 && (size_t)n * out_dim * in_dim >= (size_t)1 << 15;
+static int backward_pays(int n, int out_dim, int in_dim) {
+    return n > 1 && out_dim > 4 && (size_t)n * out_dim * in_dim >= (size_t)1 << 13;
 }
 static int forward_pays(int n, int out_dim, int in_dim) {
-    if (!worth_the_trip(n, out_dim, in_dim)) return 0;
-    return out_dim >= 16 ? n >= 8 : n >= 32 && (size_t)n * out_dim * in_dim >= (size_t)1 << 16;
+    return out_dim > 4 && n >= (out_dim >= 16 ? 8 : 32)
+        && (size_t)n * out_dim * in_dim >= (size_t)1 << 15;
 }
 
 static int least(int a, int b) { return a < b ? a : b; }
@@ -183,15 +183,33 @@ int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
     return 1;
 }
 
+/* dZ = dY relu'(Z) for n samples (Z NULL: dZ is dY itself), and its sum added to db. */
+TK_SME static void slope_rows(const float *Z, const float *dY, float *dZ, float *db, int n, int m) {
+    for (int o = 0; o < m; o += (int)svcntw()) {
+        const svbool_t p = svwhilelt_b32_s32(o, m);
+        svfloat32_t sum = svdup_n_f32(0.0f);
+        for (int i = 0; i < n; i++) {
+            const size_t at = (size_t)i * m + o;
+            svfloat32_t d = svld1_f32(p, dY + at);
+            if (Z) {
+                d = svsel_f32(svcmple_n_f32(p, svld1_f32(p, Z + at), 0.0f), svdup_n_f32(0.0f), d);
+                svst1_f32(p, dZ + at, d);
+            }
+            sum = svadd_f32_x(svptrue_b32(), sum, d);
+        }
+        if (db) svst1_f32(p, db + o, svadd_f32_m(p, svld1_f32(p, db + o), sum));
+    }
+}
+
 int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
                            const float *dY, float *dW, float *db, float *dX,
                            int n, int out_dim, int in_dim, int act) {
-    if (!worth_the_trip(n, out_dim, in_dim) || !have_unit()) return 0;
+    if (!backward_pays(n, out_dim, in_dim) || !have_unit()) return 0;
     _Alignas(128) float dZt[TK_SME_KC * TK_SME_NR];
     const int nc = least(n, TK_SME_NC);
     float *slope = NULL;
     if (act != TK_ACT_IDENTITY) {
-        slope = malloc((size_t)nc * out_dim * sizeof(float));
+        slope = scratch((size_t)nc * out_dim);
         if (!slope) return 0;
     }
     if (db) memset(db, 0, (size_t)out_dim * sizeof(float));
@@ -199,14 +217,15 @@ int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
     for (int s = 0; s < n; s += nc) {
         const int ns = least(nc, n - s);
         const float *dZ = dY + (size_t)s * out_dim;
-        if (slope) {
-            const float *z = Z + (size_t)s * out_dim;
+        const float *z = Z + (size_t)s * out_dim;
+        if (slope && act != TK_ACT_RELU) {
             for (int i = 0; i < ns * out_dim; i++)
                 slope[i] = dZ[i] * tk_act_grad_scalar(z[i], (tk_activation_t)act);
             dZ = slope;
         }
-        for (int i = 0; db && i < ns; i++)
-            for (int o = 0; o < out_dim; o++) db[o] += dZ[(size_t)i * out_dim + o];
+        if (act == TK_ACT_RELU || db)
+            slope_rows(act == TK_ACT_RELU ? z : NULL, dZ, slope, db, ns, out_dim);
+        if (slope) dZ = slope;
 
         outer_sum(dZ, out_dim, X + (size_t)s * in_dim, in_dim, dW, in_dim,
                   out_dim, in_dim, ns, s > 0);
