@@ -308,6 +308,25 @@ def test_session_length_check(tk):
            "session: cached int32 array with another n")
 
 
+def test_session_sweep(tk):
+    """Many arrays alive at once: the sweep finds nothing to drop, and must not
+    look through all of them again for every new one."""
+    s = tk.session()
+    s._SWEEP_AT = s._sweep_at = 8
+    dW = np.ones(1, np.float32)
+    alive = [np.ones(1, np.float32) for _ in range(40)]
+    sweeps = 0
+    for a in alive:
+        before = s._sweep_at
+        s.sgd_update(a, dW, 1, 0.5)
+        sweeps += s._sweep_at != before
+    check(sweeps <= 3 and len(s._fmemo) == 41, "session: 40 live arrays, few sweeps")
+    del a, alive
+    for _ in range(100):
+        s.sgd_update(np.ones(1, np.float32), dW, 1, 0.5)
+    check(len(s._fmemo) <= 80, "session: dead arrays are swept")
+
+
 def test_index_ranges(tk):
     """Out-of-range labels and visit orders raise, and nothing is written."""
     L, dL = np.zeros((2, 3), np.float32), np.full((2, 3), 7, np.float32)
@@ -548,6 +567,7 @@ def main():
     test_order_paths(tk)
     test_session(tk)
     test_session_length_check(tk)
+    test_session_sweep(tk)
     test_index_ranges(tk)
     test_session_gc(tk)
     test_session_matches_unbound(tk)

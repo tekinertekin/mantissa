@@ -716,6 +716,7 @@ class Session:
         self._lib = tk._lib
         self._fmemo = {}
         self._imemo = {}
+        self._sweep_at = self._SWEEP_AT
         self._lmemo = {}   # sgd_update_list pointer-array memo
 
     @staticmethod
@@ -732,9 +733,10 @@ class Session:
         # in _memo_get makes a recycled id at worst a rebind, never a stale
         # pointer. Dead entries are swept in bulk so the dict stays bounded
         # even under a fresh-array-per-call pattern.
-        if len(memo) >= self._SWEEP_AT:
+        if len(memo) >= self._sweep_at:
             for k in [k for k, v in memo.items() if v[0]() is None]:
                 del memo[k]
+            self._sweep_at = max(self._SWEEP_AT, 2 * len(memo))   # the living alone may pass it
         try:
             memo[id(arr)] = (_weakref.ref(arr), p)
         except TypeError:                     # non-weakrefable (array('f'))

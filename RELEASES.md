@@ -43,6 +43,9 @@ shapes that the downstream packages actually train.
 **Errors instead of silent damage**
 
 - `Session` checks the length on every call, not only when it first sees an array.
+- `Session` no longer slows down with the number of arrays alive. Past 4096 it looked
+  through all of them for each new one; a recurrent network reading 10,000 characters
+  took 5.3 s instead of 0.13.
 - Labels outside `[0, classes)` and visit orders outside `[0, n_samples)` raise
   `ValueError` in Python (NaN or -1 in C) before anything is written.
 - The thread pool survives `fork()` and a failed `pthread_create`; both used to
