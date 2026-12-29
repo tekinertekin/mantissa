@@ -343,8 +343,41 @@ whose gradient is exactly zero, the unit multiplies it, so an infinite input the
 now gives nan. `MANTISSA_SME=0` selects the NEON kernels. SME is compiled in on Apple
 only: other processors with SME have not been tested.
 
-Convolution still runs on NEON. Its time goes into laying out patches as much as into
-the product, so it needs its own design and its own measurement.
+### Convolution on the matrix unit
+
+The NEON path copies every patch into a matrix first (im2col) and multiplies then. On
+the matrix unit the copy would cost more than the product, so there is none. Output
+pixels that are neighbours in a row see input pixels that are neighbours too, for every
+tap of the kernel. An `FMOPA` therefore takes one tap of 16 filters and 16 pixels
+straight from the image, and after all taps the tile holds 16 finished pixels of 16
+channels. Only the filters are packed, and the image gets its border of zeros.
+
+`dX` is the same routine run on `dZ`, with the kernel turned around and its channel axes
+swapped. `dK` is a sum over patches for each kernel position: `dZ` in all output
+channels times the pixel in all input channels. For that both are transposed to
+channels-last, eight samples at a time.
+
+Time against the NEON kernels on 10 threads, batch 32, relu, paired medians:
+
+| in, image, filters | forward | backward |
+|---|:-:|:-:|
+| 6×14×14, 16 of 5×5 | 0.30 | 0.93 |
+| 16×28×28, 16 of 3×3 | 0.38 | 0.46 |
+| 32×28×28, 32 of 3×3 | 0.36 | 0.30 |
+| 32×14×14, 64 of 3×3 | 0.37 | 0.33 |
+
+In training, against the engine with only its dense layers on the unit: LeNet-5 0.78,
+Mini-VGG 0.40, the convolutional auto-encoder 0.62.
+
+- **Tiles are emptied four rows at a time.** Reading them row by row made every shallow
+  convolution slow: 3 input channels to 32 filters took 3 times as long as NEON, and
+  half as long after the change.
+- **The border is written from streaming mode.** With `memcpy` on the core the padded
+  image had to come back out of its cache, and 64 channels of 14×14 took twice as long.
+- **What stays on NEON:** strides other than 1; fewer than 12 taps, where emptying the
+  tile costs more than filling it; tiles filled to less than 48 of 256; the backward
+  pass with fewer than 6 input or 8 output channels; and the backward pass of kernels
+  that are not square, because `dX` pads both directions alike.
 
 ### The conv path: the batch is one GEMM
 

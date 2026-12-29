@@ -18,7 +18,7 @@ size of a weight is worth nearly as much as halving the runtime.
 
 It is dependency-free C11 with hand-written NEON and runtime-dispatched AVX2
 kernels in one portable binary, a thread pool, and a `ctypes` Python layer. On an
-Apple M4 or later, batched float32 dense layers use the
+Apple M4 or later, batched float32 dense and convolution layers use the
 [matrix unit](#the-matrix-unit-arm-sme2). It runs on the **CPU** today.
 
 **Roadmap** (not yet implemented): a GPU backend, and the sequence models the
@@ -283,7 +283,7 @@ don't assume.*
 Next to its cores, an Apple M4 has a unit built for multiplying matrices.
 Until the M4, only Apple's own Accelerate library could use it. Now it speaks a public
 instruction set, Arm's Scalable Matrix Extension, and mantissa runs its larger
-float32 dense layers there.
+float32 dense layers and convolutions there.
 
 A NEON instruction multiplies 4 pairs of numbers. One SME instruction, `FMOPA`, takes
 two vectors of 16, multiplies every element of one with every element of the other
@@ -297,7 +297,9 @@ and adds the 256 products to a 16×16 tile inside the unit:
 ```
 
 A matrix product is a sum of such outer products, and a dense layer is three of them:
-the output, the gradient of the weights and the gradient of the input.
+the output, the gradient of the weights and the gradient of the input. A convolution
+is one too: neighbouring output pixels need neighbouring input pixels, so 16 of them
+are computed together, straight from the image.
 
 **What it brings.** Time per call against mantissa's own NEON kernels, batch of 32:
 
@@ -307,6 +309,7 @@ the output, the gradient of the weights and the gradient of the input.
 | 320 → 256, one thread each | **7.7× faster** | **9.6× faster** |
 | 784 → 64, against NEON on 10 threads | **3.2× faster** | **3.7× faster** |
 | 320 → 256, against NEON on 10 threads | **3.3× faster** | **3.4× faster** |
+| 32 channels of 28×28, 32 filters of 3×3, against NEON on 10 threads | **2.8× faster** | **3.3× faster** |
 
 And whole training runs, where there is more to do than multiply:
 
@@ -315,20 +318,22 @@ And whole training runs, where there is more to do than multiply:
 | higgsml, 30 → 300 → 200 → 100 → 2 | 136 ms | 56 ms | **2.4×** |
 | mnist_flat, 784 → 64 → 32 → 10 | 32 ms | 19 ms | **1.7×** |
 | character RNN, 256 units | 1.40 s | 0.87 s | **1.6×** |
-| LeNet-5 (only its dense layers) | 159 ms | 146 ms | **1.1×** |
+| LeNet-5 | 159 ms | 115 ms | **1.4×** |
+| Mini-VGG | 1.87 s | 0.72 s | **2.6×** |
+| convolutional auto-encoder | 3.24 s | 1.99 s | **1.6×** |
 
 The RNN then spent much of its time in `tanh`, so exp and tanh were rewritten to
 vectorize as well; with that it takes 0.53 s.
 
 **When it is used.** There is nothing to configure. The library asks the CPU once, and
-uses the unit for `tk_linear_forward_batch_f32` and `tk_linear_backward_batch_f32`
-(`linear_forward_batch` and `linear_backward_batch` in a Python `Session`) from about
-32,000 multiplications per call. Below that, carrying the data there and back costs
+uses the unit for the batched dense and convolution calls
+(`linear_forward_batch`, `conv2d_forward` and their backward passes in a Python
+`Session`) from about 32,000 multiplications per call. Below that, carrying the data there and back costs
 more than it saves. One thread fills the unit, so these calls do not wake the thread
 pool.
 
-**What it does not do.** Convolutions, the narrow storage formats and single-sample
-layers still run on NEON. SME is compiled in on Apple only, because no other processor
+**What it does not do.** Convolutions with a stride or with very few taps, the narrow
+storage formats and single-sample dense layers still run on NEON. SME is compiled in on Apple only, because no other processor
 that has it has been tested; every other machine uses the kernels it always did.
 Results agree with NEON to about 1e-6, not bit for bit. `MANTISSA_SME=0` in the
 environment turns the unit off, to compare or to reproduce older numbers. To see
@@ -539,7 +544,7 @@ will reuse the same gradient and optimizer pieces.
 ```
 include/   config, dtypes + conversions, activations, ops, loss, backprop, conv, pool
 src/       implementations (conv.c: the float32 CNN family — conv2d, maxpool, softmax-xent;
-           sme.c: dense layers on the M4's matrix unit)
+           sme.c: dense and conv layers on the M4's matrix unit)
 tests/     forward round-trip checks (7 formats) + backprop & conv gradient checks
 examples/  perceptron, mixed-MLP, XOR training
 bench/     GEMV + activation-dispatch benchmark, conv shapes (benchconv)
