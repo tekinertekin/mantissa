@@ -272,6 +272,7 @@ static size_t padded_size(const conv_shape *g) {
 }
 
 /* Pixels per run; samples per dK step, fewer once they make up this many patches. */
+enum { TK_SME_THREADS = 32 };                    /* at most */
 enum { TK_SME_RUN = 16, TK_SME_GROUP = 8, TK_SME_PATCHES = 4096 };
 
 /* Next to nothing is too small. With one output channel only a sixteenth of each tile
@@ -417,7 +418,7 @@ static void conv_runs(const float *Kp, const float *bias, const int *off, int ta
 
 /* What a convolution keeps between samples. */
 typedef struct {
-    float *Kp, *image;           /* filters in panels of 32; the padded image or NULL */
+    float *Kp, *image;           /* filters in panels of 32; padded image or NULL */
     int *off;
     run_of *runs;
 } conv_plan;
@@ -486,22 +487,45 @@ static void activate_rows(void *p, int r0, int r1, int worker) {
         tk_activate(c->y + (size_t)r * c->row, (int)c->row, (tk_activation_t)c->act);
 }
 
+typedef struct {
+    const conv_shape *g;
+    const float *X, *K, *bias;
+    float *Z, *Y;
+    const conv_plan *plans;      /* one per worker */
+    int relu;
+} images_ctx;
+
+static void conv_images(void *p, int s0, int s1, int worker) {
+    const images_ctx *c = p;
+    const conv_shape *g = c->g;
+    const size_t in = (size_t)g->in_c * g->in_h * g->in_w;
+    const size_t out = (size_t)g->out_c * out_h(g) * out_w(g);
+    for (int s = s0; s < s1; s++)
+        conv_image(&c->plans[worker], g, c->X + s * in, c->bias,
+                   c->Z ? c->Z + s * out : NULL, c->Y + s * out, c->relu);
+}
+
 int tk_sme_conv_forward(const float *X, const float *K, const float *bias,
                         float *Z, float *Y, int n, int in_c, int in_h, int in_w,
-                        int out_c, int kh, int kw, int stride, int pad, int act) {
+                        int out_c, int kh, int kw, int stride, int pad, int act,
+                        int threads) {
     const conv_shape g = { in_c, in_h, in_w, out_c, kh, kw, pad };
     if (stride != 1 || !conv_pays(&g, n) || !have_unit()) return 0;
-    conv_plan plan;
-    if (!plan_make(&plan, K, &g, 0)) return 0;
-    const size_t in = (size_t)in_c * in_h * in_w, out = (size_t)out_c * out_h(&g) * out_w(&g);
-    for (int s = 0; s < n; s++)
-        conv_image(&plan, &g, X + s * in, bias, Z ? Z + s * out : NULL, Y + s * out,
-                   act == TK_ACT_RELU);
-    plan_free(&plan);
+    const size_t out = (size_t)out_c * out_h(&g) * out_w(&g);
+    conv_plan plans[TK_SME_THREADS];
+    int have = 0;
+    if (tk_threads_for((size_t)n * out * in_c * kh * kw, 1) == 1) threads = 1;
+    threads = least(least(threads, n), TK_SME_THREADS);
+    while (have < threads && plan_make(&plans[have], K, &g, 0)) have++;
+    if (!have) return 0;
+    images_ctx c = { &g, X, K, bias, Z, Y, plans, act == TK_ACT_RELU };
+    if (have > 1) tk_parallel_for_shared(n, 1, have, conv_images, &c);
+    else          conv_images(&c, 0, n, 0);
+    while (have) plan_free(&plans[--have]);
     if (act != TK_ACT_RELU && act != TK_ACT_IDENTITY) {
-        activate_ctx c = { Y, out, act };
+        activate_ctx a = { Y, out, act };
         tk_parallel_for_n(n, 1, tk_threads_for(n * out * 4, TK_MT_FULL_DENSE),
-                          activate_rows, &c);
+                          activate_rows, &a);
     }
     return 1;
 }
@@ -659,9 +683,11 @@ int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
 
 int tk_sme_conv_forward(const float *X, const float *K, const float *bias,
                         float *Z, float *Y, int n, int in_c, int in_h, int in_w,
-                        int out_c, int kh, int kw, int stride, int pad, int act) {
+                        int out_c, int kh, int kw, int stride, int pad, int act,
+                        int threads) {
     (void)X; (void)K; (void)bias; (void)Z; (void)Y; (void)n; (void)in_c; (void)in_h;
     (void)in_w; (void)out_c; (void)kh; (void)kw; (void)stride; (void)pad; (void)act;
+    (void)threads;
     return 0;
 }
 

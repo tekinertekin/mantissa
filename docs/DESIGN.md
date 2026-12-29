@@ -341,8 +341,10 @@ What decided the details:
 - **Threads.** The four performance cores share one unit: 2 to 4 threads give 2 to 3%
   together. The other cores cannot help either. Letting them compute `dW` on NEON made
   layers 1.2 to 2.4 times slower, because the unit then waits for data another core
-  has written. Spreading whole samples over all ten cores saves 9 to 21% of a
-  prediction and nothing in training, so it is not done.
+  has written. In a prediction, whole images can go to different cores, and the slow
+  cluster has a small unit of its own. On five of the ten cores that takes 0.78 to 0.90
+  of the time, on all ten 0.80 to 1.01, and in training it gains nothing. So there is
+  a call of its own for it, `tk_conv2d_predict_f32`.
 
 `dW` and `dX` came out bit-equal to NEON in a direct comparison without zero
 gradients, the forward pass within 1e-6. One difference remains: NEON skips a sample

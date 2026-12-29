@@ -1423,16 +1423,16 @@ static void conv_fwd_worker(void *p, int s0, int s1, int worker) {
     }
 }
 
-void tk_conv2d_forward_f32(const float *X, const float *K, const float *bias,
-                           float *Z, float *Y,
-                           int n, int in_c, int in_h, int in_w,
-                           int out_c, int kh, int kw,
-                           int stride, int pad, int act) {
+static void conv_forward(const float *X, const float *K, const float *bias,
+                         float *Z, float *Y,
+                         int n, int in_c, int in_h, int in_w,
+                         int out_c, int kh, int kw,
+                         int stride, int pad, int act, int threads) {
     const int oh = tk_conv2d_out_dim(in_h, kh, stride, pad);
     const int ow = tk_conv2d_out_dim(in_w, kw, stride, pad);
     if (n <= 0 || in_c <= 0 || out_c <= 0 || oh <= 0 || ow <= 0) return;
     if (tk_sme_conv_forward(X, K, bias, Z, Y, n, in_c, in_h, in_w, out_c, kh, kw,
-                            stride, pad, act))
+                            stride, pad, act, threads))
         return;
     const int npatch = oh * ow, kdim = in_c * kh * kw;
     const size_t work = (size_t)n * out_c * npatch * kdim;   /* MACs per call */
@@ -1462,6 +1462,23 @@ void tk_conv2d_forward_f32(const float *X, const float *K, const float *bias,
     if (T > 1) tk_parallel_for_n(n, 1, T, conv_fwd_worker, &c);
     else       conv_fwd_worker(&c, 0, n, 0);
     free(cols);
+}
+
+void tk_conv2d_forward_f32(const float *X, const float *K, const float *bias,
+                           float *Z, float *Y,
+                           int n, int in_c, int in_h, int in_w,
+                           int out_c, int kh, int kw,
+                           int stride, int pad, int act) {
+    conv_forward(X, K, bias, Z, Y, n, in_c, in_h, in_w, out_c, kh, kw, stride, pad, act, 1);
+}
+
+void tk_conv2d_predict_f32(const float *X, const float *K, const float *bias, float *Y,
+                           int n, int in_c, int in_h, int in_w,
+                           int out_c, int kh, int kw,
+                           int stride, int pad, int act) {
+    /* Half the pool measured best: the M4 has one matrix unit per cluster of cores. */
+    conv_forward(X, K, bias, NULL, Y, n, in_c, in_h, in_w, out_c, kh, kw, stride, pad, act,
+                 (tk_num_threads() + 1) / 2);
 }
 
 /* One sample's backward: dKp/dbp are ACCUMULATED into (worker-private or the

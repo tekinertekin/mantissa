@@ -18,7 +18,8 @@ int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
 /* Stride 1 only. Shapes as in conv.h. */
 int tk_sme_conv_forward(const float *X, const float *K, const float *bias,
                         float *Z, float *Y, int n, int in_c, int in_h, int in_w,
-                        int out_c, int kh, int kw, int stride, int pad, int act);
+                        int out_c, int kh, int kw, int stride, int pad, int act,
+                        int threads);
 int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
                          const float *dY, float *dK, float *db, float *dX,
                          int n, int in_c, int in_h, int in_w,

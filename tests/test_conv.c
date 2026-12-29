@@ -715,7 +715,7 @@ static void test_conv_batch_reference(void) {
         fill_rand(b, oc, &rng, 1.0f); fill_rand(G, ny, &rng, 1.0f);
 
         tk_conv2d_forward_f32(X, K, b, Z, Y, n, ic, h, w, oc, kh, kw, 1, pad, act);
-        tk_conv2d_forward_f32(X, K, b, NULL, Y2, n, ic, h, w, oc, kh, kw, 1, pad, act);
+        tk_conv2d_predict_f32(X, K, b, Y2, n, ic, h, w, oc, kh, kw, 1, pad, act);
         tk_conv2d_backward_f32(X, K, Z, G, dK, db, dX, n, ic, h, w, oc, kh, kw, 1, pad, act);
         tk_conv2d_backward_f32(X, K, Z, G, dK2, db, NULL, n, ic, h, w, oc, kh, kw, 1, pad, act);
         null_ok &= !memcmp(Y, Y2, ny * sizeof *Y) && !memcmp(dK, dK2, nk * sizeof *dK);

@@ -65,6 +65,11 @@ def test_conv(tk, n, in_c, in_h, in_w, out_c, kh, kw, stride, pad, act, name):
     tk.conv2d_forward(X, K, b, Z, Y, n, in_c, in_h, in_w, out_c, kh, kw,
                       stride, pad, act)
 
+    Yp = np.empty_like(Y)
+    tk.session().conv2d_predict(X, K, b, Yp, n, in_c, in_h, in_w, out_c, kh, kw,
+                                stride, pad, act)
+    check(np.allclose(Yp, Y, rtol=1e-6, atol=1e-6), f"conv2d_predict == forward's Y ({name})")
+
     # numpy reference: im2col patches @ K^T, channel-major output
     cols, oh_r, ow_r = im2col_ref(X.reshape(n, in_c, in_h, in_w),
                                   kh, kw, stride, pad)

@@ -6,6 +6,13 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 
 ---
 
+## v0.2.13 — unreleased
+
+- `tk_conv2d_predict_f32` (`conv2d_predict` in a Python `Session`): the forward pass
+  for predictions. On an M4 it uses both matrix units and takes 0.78 to 0.90 of the
+  time of `tk_conv2d_forward_f32`, bit for bit the same.
+- Dense layers on the matrix unit no longer take 32 KB of stack per call.
+
 ## v0.2.12 — 2026-12-29  (tag `v0.2.12`)
 
 Bug fixes, some of them old, and a round of speed work on the small and mid-sized

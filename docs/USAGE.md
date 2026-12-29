@@ -325,6 +325,7 @@ Runnable cross-check: [`python/test_conv_binding.py`](../python/test_conv_bindin
 | Repeated inference on fixed weights (Python) | `Mantissa().prepare(...).forward(...)` |
 | Dropout forward / backward | `tk_dropout_forward` / `tk_dropout_backward` |
 | Conv layer forward, batched float32 (NCHW) | `tk_conv2d_forward_f32` |
+| The same when no backward pass follows, on more cores | `tk_conv2d_predict_f32` |
 | Conv layer backward (dK/db/dX, batch-summed) | `tk_conv2d_backward_f32` |
 | Max pooling forward / backward (argmax scatter) | `tk_maxpool2d_f32` / `tk_maxpool2d_backward_f32` |
 | A whole batch through a float32 dense layer (CNN head) | `tk_linear_forward_batch_f32` / `tk_linear_backward_batch_f32` |

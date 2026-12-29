@@ -31,6 +31,15 @@ TK_API void tk_conv2d_forward_f32(const float *X, const float *K, const float *b
                                   int out_c, int kh, int kw,
                                   int stride, int pad, int act);
 
+/* The forward pass when nothing but Y is wanted. On a machine with a matrix unit the
+ * images are spread over half the cores, which training does not repay (docs/DESIGN.md);
+ * elsewhere it is tk_conv2d_forward_f32 without Z. */
+TK_API void tk_conv2d_predict_f32(const float *X, const float *K, const float *bias,
+                                  float *Y,
+                                  int n, int in_c, int in_h, int in_w,
+                                  int out_c, int kh, int kw,
+                                  int stride, int pad, int act);
+
 /* Convolution backward, batched. Inputs as forward plus the saved
  * pre-activation Z and the incoming gradient dY (n x out_c x oh x ow);
  * dz = dy * act'(z), the tk_linear_backward convention. Outputs (written,

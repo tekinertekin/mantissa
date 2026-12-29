@@ -230,6 +230,8 @@ class Mantissa:
             ctypes.c_int, ctypes.c_int, ctypes.c_int,  # out_c, kh, kw
             ctypes.c_int, ctypes.c_int, ctypes.c_int,  # stride, pad, act
         ]
+        self._lib.tk_conv2d_predict_f32.restype = None
+        self._lib.tk_conv2d_predict_f32.argtypes = [_f32p] * 4 + [ctypes.c_int] * 10
         self._lib.tk_conv2d_backward_f32.restype = None
         self._lib.tk_conv2d_backward_f32.argtypes = [
             _f32p, _f32p, _f32p, _f32p,           # X, K, Z, dY
@@ -830,6 +832,19 @@ class Session:
             self._fp(bias, out_c, "bias") if bias is not None else None,
             self._fp(Z, ysz, "Z") if Z is not None else None,
             self._fp(Y, ysz, "Y"),
+            n, in_c, in_h, in_w, out_c, kh, kw, stride, pad, act)
+        return Y
+
+    def conv2d_predict(self, X, K, bias, Y, n, in_c, in_h, in_w,
+                       out_c, kh, kw, stride, pad, act):
+        """conv2d_forward when no backward pass follows."""
+        oh = self.conv2d_out_dim(in_h, kh, stride, pad)
+        ow = self.conv2d_out_dim(in_w, kw, stride, pad)
+        self._lib.tk_conv2d_predict_f32(
+            self._fp(X, n * in_c * in_h * in_w, "X"),
+            self._fp(K, out_c * in_c * kh * kw, "K"),
+            self._fp(bias, out_c, "bias") if bias is not None else None,
+            self._fp(Y, n * out_c * oh * ow, "Y"),
             n, in_c, in_h, in_w, out_c, kh, kw, stride, pad, act)
         return Y
 
