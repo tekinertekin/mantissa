@@ -389,11 +389,11 @@ end to end, in the default **bfloat16**:
 
 ```
 Training XOR  (dtype=bfloat16, stochastic_rounding=1)
-  epoch    0  loss 0.32280
-  epoch 1000  loss 0.00036
-  epoch 4000  loss 0.00008
+  epoch    0  loss 0.32246
+  epoch 1000  loss 0.00034
+  epoch 4000  loss 0.00007
 predictions:
-  (0,0) -> 0.004   (0,1) -> 0.989   (1,0) -> 0.992   (1,1) -> 0.011
+  (0,0) -> 0.004   (0,1) -> 0.989   (1,0) -> 0.992   (1,1) -> 0.010
 ```
 
 That it converges in bf16 is the point of **stochastic rounding** (config
@@ -409,7 +409,7 @@ Measured — same XOR run, 4000 epochs, round-to-nearest vs SR (`make DTYPE=<n> 
 |----------|:----------------:|:-------------------:|
 | float32  | 0.00007 | 0.00007 *(SR is a no-op)* |
 | bfloat16 | 0.00662 | 0.00007 |
-| tekin8   | **0.28018 — stalled** | **0.00002 — converged** |
+| tekin8   | **0.28018 — stalled** | **0.00005 — converged** |
 
 In the 1-byte type, plain rounding never learns XOR; stochastic rounding does.
 That is the whole reason the technique exists.

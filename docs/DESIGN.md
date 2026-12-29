@@ -1292,53 +1292,36 @@ matching the forward pass.
 of `w - lr·g` discards any update below the type's ULP, so with a small learning
 rate training silently stalls. SR rounds to the neighbouring grid point with
 probability equal to the fractional distance, so an update of ⅓ ULP moves the
-weight ⅓ of the time — correct in expectation. `tk_sr_from_float` does this in
-pure bit arithmetic: **while the result is normal in the storage type**, the grid
-is exactly the float32 patterns whose low `k = 23 − TK_MANT_BITS` bits are zero,
-so adding a uniform random k-bit tail to the f32 pattern and truncating rounds up
-with probability equal to the fractional distance — a mantissa carry lands
-exactly on the next binade's first grid point, so the algebra (and the exact
-unbiasedness proof, in the source comment) holds across binade boundaries; the
-final `TK_FROM_FLOAT` is exact.
+weight ⅓ of the time — correct in expectation. `sr_block` does this in bit
+arithmetic. **While the result is normal in the storage type**, the grid is the
+float32 patterns whose low `k = 23 − TK_MANT_BITS` bits are zero, and adding k
+random bits before dropping them rounds up with probability equal to the
+fractional distance; a carry into the exponent lands on the first grid point of
+the next binade.
 
-**The qualifier is load-bearing, and getting it wrong broke SR outright where it
-matters most.** Below the type's smallest normal the grid is not the per-binade
-f32 lattice at all — it is *uniform*, spaced at the type's smallest positive
-value. Constructing the two candidates on the lattice there puts `down` on a value
-the type cannot represent, and the closing `TK_FROM_FLOAT` re-rounds it *after*
-the probability has been spent, so the expectation moves. Measured on the code
-before the fix (200k trials per point): fp4 `E[SR(0.75)] = 0.5` instead of 0.75,
-and **every** fp4 `|v| ≤ 0.25` collapsed to exactly 0 — so on the format with the
-most to gain, SR bought nothing at all across nearly its whole range, since fp4's
-smallest normal is 1.0. tekin8 `E[SR(1e-3)] = 1.95e-3`, nearly double; e5m2
-biased below ~1.5e-5. bf16/fp16/tekin32/float32 were unaffected, their subnormal
-bands lying below anything `lr·g` produces.
+**The qualifier matters.** Below the type's smallest normal the grid is uniform,
+and SR there is `floor(x + u)` with the spacing scaled to 1. An early version used
+the float32 lattice throughout: fp4 gave `E[SR(0.75)] = 0.5` and turned every
+`|v| ≤ 0.25` into 0, tekin8 doubled 1e-3. `test_sr_unbiased_own_subnormal` pins
+this in units of each format's own step, `test_sr_array` pins the whole array path.
 
-That band now routes to `tk_sr_subnormal`, where SR is simply `floor(x + u)` with
-`u ~ U[0,1)` once the spacing is scaled to 1 — the definition, on a uniform grid.
-Scaling by the compile-time `2^TK_SUB_SHIFT` is exact, so there is no division
-and no libm call, and it draws exactly one `u64` like the fast path, leaving the
-RNG cadence per weight unchanged. Two properties worth recording: the branch is
-a compare against a compile-time constant that is provably dead for
-float32/bf16/tekin32 (their smallest normal is low enough that the existing
-0/tiny guard already covers it), so the generated assembly for those is
-byte-identical before and after — no timing argument needed; and the only output
-that moves anywhere is stochastic-rounded SGD on the dtypes whose subnormal band
-is reachable. `test_sr_unbiased_own_subnormal` pins it per format, in units of
-that format's own grid step, and fails on the unfixed tree for fp16, tekin8,
-e5m2 and fp4 while passing for bf16 — the asymmetry being the point.
-No fdiv/floorf per weight, and the random tail is sign-adjusted so the up/down
-decision — and therefore every seeded weight trajectory — is bit-identical to
-the earlier floor-based implementation (verified exhaustively per exponent for
-all 7 dtypes). Exact unbiasedness is pinned by the ±SR-mean test in
-`tests/test_dtypes.c` across all 7 dtypes. This is what lets `make train` learn
+**Random numbers per block.** One generator for the whole array is a chain that
+neither a vector unit nor a second core can break. Each block of 1024 weights
+therefore has four generators of its own, seeded from the caller's `tk_rng` and the
+block's position, and the loop over the weights has no branches or calls, so the
+compiler vectorizes it. The result depends on the seed, not on the number of
+threads. Time per weight on an M4, before and after:
+
+| | 1,000 weights | 65,536 | 2,000,000 |
+|---|---:|---:|---:|
+| bfloat16 | 1.73 → 0.52 ns | 1.72 → 0.41 | 1.84 → 0.27 |
+| tekin8 | 1.89 → 0.90 | 2.26 → 0.53 | 2.23 → 0.38 |
+| fp4 | 1.97 → 1.28 | 4.78 → 0.96 | 5.09 → 0.51 |
+
+This is what lets `make train` learn
 XOR in bfloat16 without an fp32 master weight copy; on float32/tekin32 it is a
 no-op. It is the same mechanism used for FP8 weight updates on
-Hopper/Blackwell. Two codegen lessons live in the source: the 0/tiny/inf/nan
-guard is one range test routed through a `noinline` helper, because a guard
-that tail-merges into the hot path's `TK_FROM_FLOAT` call gets if-converted and
-parks a csel (the RNG rollback) on the xorshift loop-carried chain — measured
-−12% on bf16, whose SR loop is bound by exactly that chain.
+Hopper/Blackwell.
 
 The **plain (non-SR) bf16 update** has a NEON fast path on arm64: the scalar
 loop pays a `tk_float_to_bf16` call per weight — the requantizing store, not
@@ -1351,7 +1334,7 @@ scalar loop.
 
 `make benchbp` quantifies it on the XOR run (4000 epochs, final loss): in the
 1-byte tekin8, round-to-nearest stalls at 0.280 (never learns) while stochastic
-rounding reaches 0.00002; in bfloat16, 0.0066 vs 0.00007; in float32 the two are
+rounding reaches 0.00005; in bfloat16, 0.0066 vs 0.00007; in float32 the two are
 identical, as expected.
 
 **L1/L2** fold into the gradient at the optimizer step (`g += l2·w`,

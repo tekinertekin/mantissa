@@ -296,6 +296,48 @@ static void test_sr_unbiased_own_subnormal(void) {
 }
 #endif
 
+/* The tests above step one weight at a time; this one steps a long array, over several
+ * blocks and in every position of a vector. Each result must be a neighbour of the
+ * exact value, the mean over the array must be the value, the same seed must give the
+ * same weights, and nan and inf must stay where they are. */
+static void test_sr_array(void) {
+    printf("\nSR over an array:\n");
+    enum { N = 300007 };
+    static tk_scalar_t W[N], again[N];
+    static float g[N];
+    const tk_optim opt = { 1.0f, 0.0f, 0.0f, 1 };
+    const float targets[] = { 1.2f, -2.9f, 0.7f, 0.3f };
+    for (size_t t = 0; t < sizeof targets / sizeof *targets; t++) {
+        const float v = targets[t];
+        for (int i = 0; i < N; i++) { W[i] = again[i] = TK_FROM_FLOAT(0.0f); g[i] = -v; }
+        g[5] = NAN; g[N - 1] = -INFINITY;
+        tk_rng r = tk_rng_seed(7), r2 = tk_rng_seed(7);
+        tk_sgd_step(W, g, N, &opt, &r);
+        tk_sgd_step(again, g, N, &opt, &r2);
+        float lo = INFINITY, hi = -INFINITY;
+        double sum = 0;
+        for (int i = 0; i < N - 1; i++) {
+            if (i == 5) continue;
+            const float w = TK_TO_FLOAT(W[i]);
+            sum += w;
+            if (w < lo) lo = w;
+            if (w > hi) hi = w;
+        }
+        /* neighbours: nothing of the format lies strictly between them */
+        const float mid = TK_TO_FLOAT(TK_FROM_FLOAT(0.5f * (lo + hi)));
+        const double se = (double)(hi - lo) / (2 * sqrt(N));
+        check_ok(lo <= v && v <= hi && (mid == lo || mid == hi)
+              && fabs(sum / (N - 2) - v) <= 6 * se + 1e-6 && !memcmp(W, again, sizeof W),
+                 "%g: between %g and %g, mean %.5f", v, lo, hi, sum / (N - 2));
+        /* a nan has no sign to rely on, and formats without one store something else */
+        const tk_scalar_t nan = TK_FROM_FLOAT(NAN), neg = TK_FROM_FLOAT(-NAN);
+        const int nan_ok = isnan(TK_TO_FLOAT(W[5])) || !memcmp(&W[5], &nan, sizeof nan)
+                                                    || !memcmp(&W[5], &neg, sizeof neg);
+        check_ok(nan_ok && TK_TO_FLOAT(W[N - 1]) == TK_TO_FLOAT(TK_FROM_FLOAT(INFINITY)),
+                 "nan and inf are stored as TK_FROM_FLOAT stores them");
+    }
+}
+
 static void test_sr_accumulates(void) {
     /* config.h's claim for SR: an update too small to change the stored value
      * still accumulates in expectation, which is what lets a narrow type train
@@ -747,6 +789,7 @@ int main(void) {
 #if TK_MANT_BITS < 23 && TK_SUB_SHIFT <= 30
     test_sr_unbiased_own_subnormal();
 #endif
+    test_sr_array();
     test_sr_accumulates();
 
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");

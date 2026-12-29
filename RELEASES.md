@@ -16,6 +16,9 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
   block scales, with a third less output error, at the speed of no scales.
 - The MNIST demo takes `MANTISSA_SCALES=rows` or `blocks` in place of
   `MANTISSA_BLOCKED=1`.
+- Stochastic rounding is vectorized and uses several cores: 1.5 times faster on
+  1,000 weights, 6 to 10 times on 2 million. **A seed gives different weights than
+  before**; they do not depend on the number of threads.
 - Dense layers on the matrix unit no longer take 32 KB of stack per call.
 
 ## v0.2.12 — 2026-12-29  (tag `v0.2.12`)

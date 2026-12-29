@@ -91,102 +91,98 @@ tk_optim tk_optim_default(float lr) {
     return o;
 }
 
-/* Out-of-line landing pad for SR's 0/tiny/inf/nan guard. Deliberately noinline:
- * if the guard path ends in the same TK_FROM_FLOAT call as the hot path, clang
- * tail-merges the two and if-converts the guard, parking a csel (the RNG-state
- * rollback) on the xorshift loop-carried chain -- measured -12% on bf16, whose
- * SR loop is bound by exactly that chain. A distinct call target forces a real,
- * predictable branch and keeps the chain at its 3-eor minimum. */
-static tk_scalar_t __attribute__((noinline, cold)) tk_sr_guarded(float v) {
-    return TK_FROM_FLOAT(v);
+/* Stochastic rounding (Gupta et al., 2015, arXiv:1502.02551): a value between two
+ * neighbours of the storage grid goes to the upper one with probability equal to its
+ * distance from the lower, so E[result] = value.
+ *
+ * Normal results: the grid is the float32 patterns with k = 23 - TK_MANT_BITS low zeros
+ * and, within a binade, value is affine in the pattern. Adding k random bits and
+ * dropping the low k is therefore the definition, and a carry into the exponent lands
+ * on the first grid point of the next binade. What is left of the pattern, minus the
+ * difference of the exponent biases, is the code of the result.
+ *
+ * Below the smallest normal the grid is uniform with spacing 2^-TK_SUB_SHIFT, and the
+ * code is floor(|v| 2^TK_SUB_SHIFT + u). fp4 lives almost entirely there.
+ *
+ * Written without branches or calls, over blocks, for the compiler to vectorize. Every
+ * block has random numbers of its own, so the result does not depend on the number of
+ * threads. nan and inf take the ordinary conversion. */
+#if TK_MANT_BITS < 23
+enum { SR_BLOCK = 1024, SR_LANES = 4 };
+
+/* n random words from SR_LANES xorshift64 generators side by side. */
+static void random_words(uint32_t *restrict out, int n, uint64_t seed) {
+    uint64_t s[SR_LANES], w[SR_LANES];
+    for (int k = 0; k < SR_LANES; k++) s[k] = tk_rng_seed(seed + (uint64_t)k).s;
+    for (int i = 0; i < n; i += 2 * SR_LANES) {
+        for (int k = 0; k < SR_LANES; k++) {
+            uint64_t x = s[k];
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            s[k] = w[k] = x;
+        }
+        memcpy(out + i, w, sizeof w);
+    }
 }
 
-/* Below the storage type's smallest NORMAL value the representable grid is
- * UNIFORM with spacing 2^-TK_SUB_SHIFT -- it is not the per-binade lattice the
- * fast path below assumes. Feeding that band through the fast path puts `down`
- * on a value the type cannot hold, and the closing TK_FROM_FLOAT re-rounds it
- * *after* the probability has been spent, which biases the result. Measured on
- * the pre-fix code: fp4 E[SR(0.75)] = 0.5 rather than 0.75, and every |v| <=
- * 0.25 collapsed to exactly 0 -- so SR bought nothing at all in the band it
- * exists to serve; tekin8 E[SR(1e-3)] = 1.95e-3, nearly double.
- *
- * On a uniform grid SR is simply floor(x + u), u ~ U[0,1), once the spacing is
- * scaled to 1: that lands on the upper neighbour with probability frac(x), which
- * is the definition of stochastic rounding. Draws exactly one u64, like the fast
- * path, so the RNG cadence per weight is unchanged.
- *
- * Only compiled where the band is reachable. bf16/float32 place their smallest
- * normal at 2^-126, and tekin32 at 2^-62, so for those the 0/tiny guard above
- * already catches everything this would handle (and 2^133 / 2^149 would not
- * scale in float32 anyway). */
-#if TK_MANT_BITS < 23 && TK_SUB_SHIFT <= 30
-/* x * 2^e, exact and branch-free for the small |e| used here (the product's
- * exponent stays inside float32's normal range), so this path needs no libm
- * call and no division. */
-static inline float tk__scale2(float x, int e) {
-    return x * tk__u2f(tk__f2u(1.0f) + ((uint32_t)e << 23));
+typedef struct {
+    tk_scalar_t *W;
+    const float *dW;
+    const tk_optim *opt;
+    uint64_t seed;
+    int n;
+} sr_ctx;
+
+static void sr_block(const sr_ctx *c, int block) {
+    const int from = block * SR_BLOCK, n = c->n - from < SR_BLOCK ? c->n - from : SR_BLOCK;
+    tk_scalar_t *restrict W = c->W + from;
+    const float *restrict dW = c->dW + from;
+    const float lr = c->opt->lr, l1 = c->opt->l1, l2 = c->opt->l2;
+    const uint32_t sign = (uint32_t)(TK_FROM_FLOAT(-1.0f) ^ TK_FROM_FLOAT(1.0f));
+    const uint32_t top = (uint32_t)TK_FROM_FLOAT(INFINITY);   /* or the largest finite */
+    const int k = 23 - TK_MANT_BITS;
+    uint32_t r[SR_BLOCK];
+    float w[SR_BLOCK];
+    random_words(r, n, c->seed + (uint64_t)block * SR_LANES);
+
+    uint32_t odd = 0;                            /* any nan or inf? */
+    for (int i = 0; i < n; i++) {
+        const float v = TK_TO_FLOAT(W[i]);
+        const float g = dW[i] + l2 * v + (v > 0.0f ? l1 : v < 0.0f ? -l1 : 0.0f);
+        w[i] = v - lr * g;
+        odd |= (tk__f2u(w[i]) & 0x7F800000u) == 0x7F800000u;
+    }
+    for (int i = 0; i < n; i++) {
+        const uint32_t bits = tk__f2u(w[i]), mag = bits & 0x7FFFFFFFu;
+        uint32_t code = ((mag + (r[i] >> (32 - k))) >> k)
+                      - ((uint32_t)(TK_MIN_NORM_BEXP - 1) << TK_MANT_BITS);
+#if TK_MIN_NORM_BEXP > 1
+        const float a = tk__u2f(mag) * (float)(1u << TK_SUB_SHIFT);
+        const int low = mag < (uint32_t)TK_MIN_NORM_BEXP << 23;
+        const uint32_t steps = (uint32_t)(int32_t)((low ? a : 0.0f)
+                                                   + (float)(r[i] >> 9) * 0x1p-23f);
+        code = low ? steps : code;
+#endif
+        code = code < top ? code : top;
+        const tk_scalar_t q = (tk_scalar_t)(code | (bits >> 31 ? sign : 0u));
+        W[i] = q;
+    }
+    for (int i = 0; odd && i < n; i++)
+        if (!isfinite(w[i])) W[i] = TK_FROM_FLOAT(w[i]);
 }
 
-static tk_scalar_t __attribute__((noinline)) tk_sr_subnormal(float v, tk_rng *rng) {
-    const float a = v < 0.0f ? -v : v;
-    /* Caller enters only for |v| below the type's smallest normal, so the scaled
-     * magnitude is bounded by 2^TK_MANT_BITS+1 (fp16's 1024 is the largest across
-     * the dtypes compiled here) and the truncating cast cannot overflow. */
-    const uint32_t n = (uint32_t)(tk__scale2(a, TK_SUB_SHIFT) + tk_rng_f01(rng));
-    const float q = tk__scale2((float)n, -TK_SUB_SHIFT);
-    return TK_FROM_FLOAT(v < 0.0f ? -q : q);
+static void sr_blocks(void *p, int b0, int b1, int worker) {
+    (void)worker;
+    for (int b = b0; b < b1; b++) sr_block(p, b);
 }
-#define TK_HAVE_SR_SUBNORMAL 1
-#endif
 
-/* Stochastic rounding to the active storage grid, in pure bit arithmetic: add
- * a random k-bit tail below the target's mantissa width to the f32 pattern,
- * then truncate onto the grid (Gupta et al., 2015, arXiv:1502.02551). No
- * fdiv/floorf/int->float convert per weight.
- *
- * Unbiasedness. Let k = 23 - TK_MANT_BITS and f = bits mod 2^k. Grid points are
- * the f32 patterns with k low zeros; the two neighbours of v are down =
- * bits - f and up = down + 2^k. Since the f32 value is affine in the bit
- * integer within a binade with slope ulp32 = 2^(bexp-150), and a mantissa
- * carry into the exponent lands exactly on the next binade's first grid point
- * (still 2^k * ulp32 above `down` in value), val(up) - val(down) =
- * 2^k * ulp32 throughout. With r uniform on [0, 2^k), (bits + r) & ~(2^k - 1)
- * yields `up` iff f + r >= 2^k, i.e. with probability f/2^k, so
- *   E[result] = val(down) + (f/2^k)(val(up) - val(down)) = v   exactly.
- * (Negative values: the pattern is sign-magnitude, so the identical algebra
- * runs on |v|; the sign-conditional tail below only aligns the decision with
- * the previous float implementation, it does not affect the probability.)
- * Grid points carry <= TK_MANT_BITS+1 significand bits, so the final
- * TK_FROM_FLOAT is exact -- but only for target-NORMAL results. The argument
- * above needs the grid to be the per-binade f32 lattice, which stops being true
- * below the type's smallest normal; that band is uniform instead and goes to
- * tk_sr_subnormal. Draws exactly one u64 per non-guarded weight either way. */
-static inline tk_scalar_t tk_sr_from_float(float v, tk_rng *rng) {
-    const uint32_t bits = tk__f2u(v);
-    const uint32_t bexp = (bits >> 23) & 0xFFu;
-    /* 0 / tiny / inf / nan in one unsigned range test; bexp==0 covers v==0.
-     * No RNG draw here, matching the pre-integer-SR stream. */
-    if (bexp - ((uint32_t)TK_MANT_BITS + 1u) >= 0xFEu - (uint32_t)TK_MANT_BITS)
-        return tk_sr_guarded(v);
-#if defined(TK_HAVE_SR_SUBNORMAL)
-    /* Invariant compare against a compile-time constant; for bf16 (where
-     * TK_MIN_NORM_BEXP == 1) the guard above has already taken every value this
-     * could match, so the default build's tuned SR loop is unaffected. */
-    if (bexp < (uint32_t)TK_MIN_NORM_BEXP) return tk_sr_subnormal(v, rng);
-#endif
-#if TK_MANT_BITS >= 23
-    (void)tk_rng_u64(rng);       /* grid is exact; draw keeps the stream aligned */
-    return TK_FROM_FLOAT(v);
-#else
-    const uint32_t k    = 23u - (uint32_t)TK_MANT_BITS;
-    const uint32_t mask = (1u << k) - 1u;
-    const uint32_t t    = (uint32_t)(tk_rng_u64(rng) >> (64u - k));
-    const uint32_t sgn  = (uint32_t)((int32_t)bits >> 31);   /* all-ones if v<0 */
-    const uint32_t r    = (t ^ ~sgn) & mask;   /* mask-t / t: matches the old
-                                                * floor-based decision either sign */
-    return TK_FROM_FLOAT(tk__u2f((bits + r) & ~mask));
-#endif
+static void sr_step(tk_scalar_t *W, const float *dW, int n, const tk_optim *opt, tk_rng *rng) {
+    sr_ctx c = { W, dW, opt, tk_rng_u64(rng), n };
+    const int blocks = (n + SR_BLOCK - 1) / SR_BLOCK;
+    const int T = tk_threads_for((size_t)n * 4, TK_MT_FULL_DENSE);
+    if (T > 1) tk_parallel_for_n(blocks, 1, T, sr_blocks, &c);
+    else       sr_blocks(&c, 0, blocks, 0);
 }
+#endif
 
 #if defined(__aarch64__) && TK_DTYPE == TK_DTYPE_BFLOAT16
 /* float32x4 -> bf16x4, bit-identical to tk_float_to_bf16 (RNE via +0x7FFF plus
@@ -206,16 +202,19 @@ static inline uint16x4_t tk_bf16_rne_narrow(float32x4_t w) {
 void tk_sgd_step(tk_scalar_t *restrict W, const float *restrict dW,
                  int n, const tk_optim *opt, tk_rng *rng) {
     const float lr = opt->lr, l1 = opt->l1, l2 = opt->l2;
-    const int sr = opt->stochastic && rng;
-    tk_rng r = sr ? *rng : (tk_rng){0};                 /* keep RNG state in a register */
+#if TK_MANT_BITS < 23                                    /* else the grid is exact */
+    if (opt->stochastic && rng) { sr_step(W, dW, n, opt, rng); return; }
+#else
+    (void)rng;
+#endif
     int i = 0;
 #if defined(__aarch64__) && TK_DTYPE == TK_DTYPE_BFLOAT16
     /* Plain-SGD bf16 fast path: the scalar loop pays a tk_float_to_bf16 call
      * per weight (the requantizing store dominates, not the FMA). Widen with a
      * shift, update with a fused vfmsq -- the same single-rounding w - lr*g the
      * scalar fmsub computes -- and narrow in-register: bit-identical
-     * trajectories, no call. L1/L2/SR take the scalar loop below. */
-    if (!sr && l1 == 0.0f && l2 == 0.0f) {
+     * trajectories, no call. L1/L2 take the scalar loop below. */
+    if (l1 == 0.0f && l2 == 0.0f) {
         const float32x4_t vlr = vdupq_n_f32(lr);
         for (; i + 8 <= n; i += 8) {
             const uint16x8_t h = vld1q_u16(W + i);
@@ -233,9 +232,8 @@ void tk_sgd_step(tk_scalar_t *restrict W, const float *restrict dW,
         if (l2 != 0.0f) g += l2 * w;
         if (l1 != 0.0f) g += l1 * (w > 0.0f ? 1.0f : (w < 0.0f ? -1.0f : 0.0f));
         w -= lr * g;
-        W[i] = sr ? tk_sr_from_float(w, &r) : TK_FROM_FLOAT(w);
+        W[i] = TK_FROM_FLOAT(w);
     }
-    if (sr) *rng = r;
 }
 
 void tk_dropout_forward(float *restrict y, uint8_t *restrict mask,
