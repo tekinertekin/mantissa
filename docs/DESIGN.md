@@ -331,11 +331,18 @@ What decided the details:
 - **Small layers stay on NEON.** The operands have to reach the unit through the
   shared L2 cache. The first thresholds came from calling one kernel in a loop, where
   the data stays on the unit's side, and were too low: with other work in between,
-  32×10×84 was slower. Measured that way both directions break even at 2^14 to 2^15
-  multiplications, and later for a forward pass with fewer than 16 outputs, which
-  leaves most of a tile empty.
+  32×10×84 was slower. Measured that way a forward pass breaks even at 2^15
+  multiplications, and needs 32 samples if it has fewer than 16 outputs, which leaves
+  most of a tile empty. A backward pass breaks even at 2^13.
+- **The core touches as little as possible in between.** `dZ` and the bias gradient
+  were computed on the core, and the unit then had to fetch them out of its cache.
+  Doing both on the unit's side made 300→200 take 0.57 of the time and 30→300 0.40.
 - **Entering streaming mode once per call instead of once per panel** changed nothing.
-- **Threads.** A second thread on the same cluster would share the same unit.
+- **Threads.** The four performance cores share one unit: 2 to 4 threads give 2 to 3%
+  together. The other cores cannot help either. Letting them compute `dW` on NEON made
+  layers 1.2 to 2.4 times slower, because the unit then waits for data another core
+  has written. Spreading whole samples over all ten cores saves 9 to 21% of a
+  prediction and nothing in training, so it is not done.
 
 `dW` and `dX` came out bit-equal to NEON in a direct comparison without zero
 gradients, the forward pass within 1e-6. One difference remains: NEON skips a sample
@@ -353,35 +360,56 @@ straight from the image, and after all taps the tile holds 16 finished pixels of
 channels. Only the filters are packed, and the image gets its border of zeros.
 
 `dX` is the same routine run on `dZ`, with the kernel turned around and its channel axes
-swapped. `dK` is a sum over patches for each kernel position: `dZ` in all output
-channels times the pixel in all input channels. For that both are transposed to
-channels-last, eight samples at a time.
+swapped. `dK` is the same routine again. With the channels of the image last, one row
+of the kernel over a pixel is a run of `kw × in_c` floats side by side, so `dK` is a
+sum over pixels of `dZ` in up to 32 channels times such runs of 16: pixels take the
+place of taps. Up to eight samples go into one sum.
 
 Time against the NEON kernels on 10 threads, batch 32, relu, paired medians:
 
 | in, image, filters | forward | backward |
 |---|:-:|:-:|
-| 6×14×14, 16 of 5×5 | 0.30 | 0.93 |
-| 16×28×28, 16 of 3×3 | 0.38 | 0.46 |
-| 32×28×28, 32 of 3×3 | 0.36 | 0.30 |
-| 32×14×14, 64 of 3×3 | 0.37 | 0.33 |
-
-In training, against the engine with only its dense layers on the unit: LeNet-5 0.78,
-Mini-VGG 0.40, the convolutional auto-encoder 0.62.
+| 1×28×28, 6 of 5×5 | 0.36 | 0.84 |
+| 6×14×14, 16 of 5×5 | 0.33 | 0.52 |
+| 16×28×28, 16 of 3×3 | 0.26 | 0.25 |
+| 32×28×28, 32 of 3×3 | 0.31 | 0.26 |
+| 32×14×14, 64 of 3×3 | 0.33 | 0.28 |
 
 - **Tiles are emptied four rows at a time.** Reading them row by row made every shallow
   convolution slow: 3 input channels to 32 filters took 3 times as long as NEON, and
   half as long after the change.
+- **Whole cache lines.** Storing part of a 64-byte line takes the unit 3 to 6 times as
+  long as storing all of it. The rows of a padded image therefore start on a line and
+  share their border with the next row, and the last vector of a row is written whole.
+  Copying 32 channels of 28×28 went from 2.5 to 0.7 µs.
+- **The first `dK` left the tiles empty.** It multiplied all output channels by all
+  input channels of one pixel, one kernel position at a time. With 6 inputs and 16
+  outputs one tile of four was in use, and that one by three eighths; on a batch of 128
+  the layer was slower than on NEON. As a run of the forward kernel it takes 0.53 of
+  that time.
+- **Two or three channels become four**, with zeros, since four vectors interleave
+  directly. That opened the unit to the first layer of a network on color images.
 - **The border is written from streaming mode.** With `memcpy` on the core the padded
   image had to come back out of its cache, and 64 channels of 14×14 took twice as long.
 - **Large images go through fewer at a time.** Emptying the tiles of `dK` is shared by
   up to eight samples, but by no more than it takes to reach 4096 patches: past that
   the transposed copies only push each other out of the L2 cache. Training on 128×128
   images, batch 8: 0.34 to 0.25 s and 201 to 155 MiB, same bits.
-- **What stays on NEON:** strides other than 1; fewer than 12 taps, where emptying the
-  tile costs more than filling it; tiles filled to less than 48 of 256; the backward
-  pass with fewer than 6 input or 8 output channels; and the backward pass of kernels
-  that are not square, because `dX` pads both directions alike.
+- **What stays on NEON:** strides other than 1; fewer than 2^12 multiplications; the
+  gradient from one or two channels to one; and the backward pass of kernels that are
+  not square, because `dX` pads both directions alike.
+- **Tried without gain:** 2×2 pooling on the unit (forward 11 to 18 times slower),
+  reading the image without a border under masks, moving addresses apart by 4 KB,
+  halving the batch to fit the cache, one scratch buffer kept for good.
+
+### The recurrence
+
+`src/rnn.c` runs a tanh recurrence over a whole sequence. A step is one dense layer and
+could be called as such, which is what mantissa-rnn did first; but a dense forward pass
+rearranges `W` for the unit every time, and between two steps `W` does not change. Doing
+that once per sequence cuts a step from 14.2 to 9.2 µs forward and from 9.3 to 5.4 µs
+backward (32 samples, 256 units). A single step of a single sample does not repay it
+and takes the ordinary dense path.
 
 ### The conv path: the batch is one GEMM
 
