@@ -685,6 +685,76 @@ static void test_dense_batch_reference(void) {
     check_ok(guard_ok, "dense batch: nothing written past the end");
 }
 
+/* Stride-1 convolutions wide enough for the matrix unit, against float64. */
+static void test_conv_batch_reference(void) {
+    static const int shapes[][9] = {        /* n, in_c, in_h, in_w, out_c, kh, kw, pad, act */
+        { 5, 6, 14, 14, 16, 5, 5, 0, TK_ACT_RELU },  { 9, 8, 9, 20, 17, 3, 3, 1, TK_ACT_TANH },
+        { 8, 16, 7, 33, 32, 3, 3, 1, TK_ACT_RELU },  { 1, 17, 12, 16, 33, 3, 3, 2, TK_ACT_IDENTITY },
+        { 3, 33, 6, 15, 40, 3, 3, 1, TK_ACT_RELU },  { 17, 7, 11, 13, 8, 3, 3, 0, TK_ACT_SIGMOID },
+        { 2, 40, 10, 47, 70, 1, 1, 0, TK_ACT_RELU }, { 4, 3, 16, 18, 20, 5, 5, 2, TK_ACT_RELU },
+        { 6, 12, 13, 17, 24, 2, 4, 1, TK_ACT_RELU }, { 10, 6, 8, 31, 15, 5, 5, 4, TK_ACT_TANH },
+    };
+    float worst = 0.0f;
+    int guard_ok = 1, act_ok = 1, null_ok = 1;
+    tk_rng rng = tk_rng_seed(173);
+    for (size_t t = 0; t < sizeof shapes / sizeof *shapes; t++) {
+        const int *q = shapes[t], n = q[0], ic = q[1], h = q[2], w = q[3], oc = q[4];
+        const int kh = q[5], kw = q[6], pad = q[7], act = q[8];
+        const int oh = h + 2 * pad - kh + 1, ow = w + 2 * pad - kw + 1;
+        const size_t nx = (size_t)n * ic * h * w, ny = (size_t)n * oc * oh * ow;
+        const size_t nk = (size_t)oc * ic * kh * kw;
+        float *X = guarded(nx), *K = guarded(nk), *b = guarded(oc), *G = guarded(ny);
+        float *Z = guarded(ny), *Y = guarded(ny), *Y2 = guarded(ny);
+        float *dK = guarded(nk), *dK2 = guarded(nk), *db = guarded(oc), *dX = guarded(nx);
+        double *z = calloc(ny, sizeof *z), *rk = calloc(nk, sizeof *rk);
+        double *rb = calloc(oc, sizeof *rb), *rx = calloc(nx, sizeof *rx);
+        if (!z || !rk || !rb || !rx) abort();
+        fill_rand(X, nx, &rng, 1.0f); fill_rand(K, nk, &rng, 0.3f);
+        fill_rand(b, oc, &rng, 1.0f); fill_rand(G, ny, &rng, 1.0f);
+
+        tk_conv2d_forward_f32(X, K, b, Z, Y, n, ic, h, w, oc, kh, kw, 1, pad, act);
+        tk_conv2d_forward_f32(X, K, b, NULL, Y2, n, ic, h, w, oc, kh, kw, 1, pad, act);
+        tk_conv2d_backward_f32(X, K, Z, G, dK, db, dX, n, ic, h, w, oc, kh, kw, 1, pad, act);
+        tk_conv2d_backward_f32(X, K, Z, G, dK2, db, NULL, n, ic, h, w, oc, kh, kw, 1, pad, act);
+        null_ok &= !memcmp(Y, Y2, ny * sizeof *Y) && !memcmp(dK, dK2, nk * sizeof *dK);
+
+        size_t at = 0;
+        for (int s = 0; s < n; s++)
+            for (int o = 0; o < oc; o++)
+                for (int i = 0; i < oh; i++)
+                    for (int j = 0; j < ow; j++, at++) {
+                        const double dz = (double)G[at] * tk_act_grad_scalar(Z[at], act);
+                        act_ok &= Y[at] == tk_act_scalar(Z[at], act);
+                        z[at] = b[o];
+                        rb[o] += dz;
+                        for (int c = 0; c < ic; c++)
+                            for (int y = 0; y < kh; y++)
+                                for (int x = 0; x < kw; x++) {
+                                    const int r = i + y - pad, u = j + x - pad;
+                                    if (r < 0 || r >= h || u < 0 || u >= w) continue;
+                                    const size_t kx = (((size_t)o * ic + c) * kh + y) * kw + x;
+                                    const size_t xx = (((size_t)s * ic + c) * h + r) * w + u;
+                                    z[at] += (double)K[kx] * X[xx];
+                                    rk[kx] += dz * X[xx];
+                                    rx[xx] += dz * K[kx];
+                                }
+                    }
+        worst = fmaxf(worst, worst_rel(Z, z, ny, &guard_ok));
+        worst = fmaxf(worst, worst_rel(dK, rk, nk, &guard_ok));
+        worst = fmaxf(worst, worst_rel(db, rb, oc, &guard_ok));
+        worst = fmaxf(worst, worst_rel(dX, rx, nx, &guard_ok));
+        guard_ok &= Y[ny] == DR_GUARD && Y2[ny] == DR_GUARD && dK2[nk] == DR_GUARD;
+        float *const bufs[] = { X, K, b, G, Z, Y, Y2, dK, dK2, db, dX };
+        for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) free(bufs[i] - 1);
+        free(z); free(rk); free(rb); free(rx);
+    }
+    check_ok(worst < 4e-6f, "conv batch: forward and gradients match float64 (max err %.1e)",
+             worst);
+    check_ok(act_ok, "conv batch: Y is act(Z)");
+    check_ok(null_ok, "conv batch: same result without Z and without dX");
+    check_ok(guard_ok, "conv batch: nothing written past the end");
+}
+
 /* Every window/stride against a plain reference: values, first-maximum index,
  * argmax left out, and a nan that must come through with its own index. */
 static void test_maxpool_reference(void) {
@@ -843,6 +913,7 @@ int main(void) {
 
     test_dense_leftover_rows();
     test_dense_batch_reference();
+    test_conv_batch_reference();
     test_maxpool_reference();
     test_sgd_threaded();
     test_conv_wide_dk();
