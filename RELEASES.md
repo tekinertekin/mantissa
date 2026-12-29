@@ -28,6 +28,13 @@ shapes that the downstream packages actually train.
 - **A pooling or convolution window larger than its input produces nothing.** It
   used to report one output and read out of bounds.
 
+- **Convolutions with a padding of two or more are right again.** The fast path for
+  stride 1 could write past a short run, so some widths gave wrong outputs.
+- **fp4 clamps very large values to 6.** Above about 1.3e8 it stored 0.
+- **The rounding of batched convolution gradients moved** by up to 4e-7 of the
+  largest entry. In return it no longer depends on the thread count for batches of
+  eight or more, except in layers with very many taps.
+
 **Errors instead of silent damage**
 
 - `Session` checks the length on every call, not only when it first sees an array.
@@ -48,29 +55,32 @@ shapes that the downstream packages actually train.
 
 | | 1 thread | 10 threads |
 |---|:-:|:-:|
-| dense forward, batch 32, 64×784 | 1.01 | **0.34** |
-| dense forward, batch 32, 10×64 | **0.64** | **0.65** |
-| dense backward, batch 32, 300×28 | **0.75** | **0.47** |
-| conv forward, LeNet C1 | **0.38** | **0.46** |
-| conv backward, LeNet C1 | **0.58** | **0.80** |
-| conv backward, LeNet C3 | **0.85** | 1.09 |
-| max pooling 2×2/2, VGG block | **0.31** | **0.09** |
+| dense forward, batch 32, 64×784 | **0.69** | **0.24** |
+| dense forward, batch 32, 10×64 | **0.70** | **0.70** |
+| dense forward, batch 1024, 200×300 | **0.84** | **0.77** |
+| dense backward, batch 32, 300×28 | **0.88** | **0.52** |
+| dense backward, batch 32, 200×300 | **0.65** | **0.43** |
+| conv forward, LeNet C1 | **0.47** | **0.48** |
+| conv forward, 32→32 at 28×28 | 1.02 | **0.72** |
+| conv forward, 16→1 at 28×28 | **0.27** | **0.26** |
+| conv backward, LeNet C1 | **0.89** | **0.88** |
+| conv backward, LeNet C3 | **0.89** | **0.71** |
+| conv backward, 32→32 at 28×28 | 0.99 | **0.73** |
+| conv backward, 16→1 at 28×28 | 0.97 | **0.37** |
+| max pooling 2×2/2, 32 planes of 28×28 | **0.33** | **0.12** |
+| its backward pass | 1.08 | **0.42** |
 | max pooling 3×3/2 | 1.02–1.17 | **0.36** |
 | bf16 forward, 10×784 | **0.52** | **0.52** |
 | bf16 batch forward, 64 × 300×300 | 1.00 | **~0.35** |
 | block-scaled tekin8 forward, 2048×2048 | 1.00 | **0.31** |
-| plain SGD, 1M parameters | 1.00 | **0.42** |
+| plain SGD, 1M parameters | 0.97 | **0.37** |
 
-Where it comes from: jobs that do not need the whole pool wake four threads,
-small convolutions use the batch GEMM, leftover rows go through the 4-row kernel,
-and the dense backward takes four samples per pass. Rows marked above 1.00 are
-real: C3 backward on ten threads got slower, and the nan check costs non-2×2
-pooling a little on one thread.
-
-**Memory.** The backward pass of a 384→256 3×3 convolution needs 8 MiB of scratch
-on ten threads instead of 39.
-
----
+Where it comes from: jobs that do not need the whole pool wake four threads, threads
+take work from a shared counter instead of equal shares, and a backward pass is one
+wake-up instead of two or three. Small convolutions use the batch GEMM, a single
+output channel skips it, and the dense head takes two samples per pass forward and
+four non-zero gradients per pass backward. The rows above 1.00 are real: on one
+thread, pooling pays for its nan check and for clearing plane by plane.
 
 ## v0.2.11 — 2026-08-21  (tag `v0.2.11`)
 
