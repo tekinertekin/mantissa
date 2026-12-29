@@ -283,6 +283,13 @@ a matrix streaming from memory, here both operands sit in L1. Time against the
 one-sample kernel, M4, paired medians: 0.73 (32×128×3136), 0.75 (1024×200×300),
 0.80 (222×120×400), 0.91 (32×200×300), 1.00 (32×84×120 and a batch of one).
 
+The backward pass applies four updates per load and store of the row it is
+building. It gathers the non-zero gradients first, up to 64 at a time: after a ReLU
+about half of them are zero, so taking four as they come found a zero nearly every
+time and fell back to one update per pass. The order is kept, and so are the bits.
+Same measurement: 0.78 (32×128×3136), 0.87 (32×200×300), 0.95 to 0.98 for the small
+layers.
+
 ### The conv path: the batch is one GEMM
 
 The first conv implementation was per-sample: im2col one sample's patch
