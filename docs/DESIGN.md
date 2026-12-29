@@ -431,6 +431,12 @@ dX's reduction order over out_c is the kernel's tile order (ULP-level
 differences, same envelope as the forward's documented reduction-order
 caveat; the finite-difference and numpy cross-checks are the contract).
 
+**Forward columns come from a shared counter**, 64 at a time (`TK_CONV_PB` panels),
+instead of in ten equal shares that made the fast cores wait. An output does not
+depend on who computed it, so the bits hold. Layers take 0.76 to 0.97 of the time;
+the coarser 128 and 256 columns were as good on large batches but up to 1.8× slower
+on a batch of one.
+
 ### Activation dispatch: switch beats a function pointer
 
 Intuition says an indirect `function pointer` avoids the cost of a `switch`.

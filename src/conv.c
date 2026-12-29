@@ -727,8 +727,8 @@ static int conv_fwd_gemm(const float *X, const float *K, const float *bias,
     convg_pack_A(K, Ap, g->out_c, g->kdim);
 
     tk_convg_fwd_ctx c = { X, bias, Ap, Z, Y, Bp, *g, act };
-    if (T > 1) tk_parallel_for_n((int)g->ncols, TK_CONV_NR * TK_CONV_PB, T,
-                                 convg_fwd_worker, &c);
+    if (T > 1) tk_parallel_for_shared((int)g->ncols, TK_CONV_NR * TK_CONV_PB, T,
+                                      convg_fwd_worker, &c);
     else       convg_fwd_worker(&c, 0, (int)g->ncols, 0);
     free(Ap); free(Bp);
     return 1;
