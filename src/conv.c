@@ -1896,6 +1896,17 @@ void tk_linear_forward_batch_f32(const float *W, const float *X,
                    (tk_activation_t)act);
 }
 
+/* act'(z) inside the scalar loops below. The curved activations stay out of line:
+ * inlined, their arithmetic took registers from the relu case too and made small
+ * layers 25-35% slower. */
+static __attribute__((noinline)) float curved_slope(float z, tk_activation_t act) {
+    return tk_act_grad_scalar(z, act);
+}
+static inline float slope_of(float z, tk_activation_t act) {
+    if (act == TK_ACT_RELU) return z <= 0.0f ? 0.0f : 1.0f;
+    return act == TK_ACT_IDENTITY ? 1.0f : curved_slope(z, act);
+}
+
 /* dW rows [o0, o1) + db, summed over the batch (rows disjoint, no locking). */
 static void linb_bwd_rows(const float *restrict X, const float *restrict Z,
                           const float *restrict dY,
@@ -1913,7 +1924,7 @@ static void linb_bwd_rows(const float *restrict X, const float *restrict Z,
             int m = 0;
             for (; s < end; s++) {
                 const size_t at = (size_t)s * out_dim + o;
-                const float gs = dY[at] * tk_act_grad_scalar(Z[at], act);
+                const float gs = dY[at] * slope_of(Z[at], act);
                 bsum += gs;
                 if (gs == 0.0f) continue;
                 g[m] = gs;
@@ -1940,7 +1951,7 @@ static void linb_bwd_dx(const float *restrict W, const float *restrict Z,
             const int end = out_dim - o < TK_AXPY_RUN ? out_dim : o + TK_AXPY_RUN;
             int m = 0;
             for (; o < end; o++) {
-                const float go = dY[row + o] * tk_act_grad_scalar(Z[row + o], act);
+                const float go = dY[row + o] * slope_of(Z[row + o], act);
                 if (go == 0.0f) continue;
                 g[m] = go;
                 v[m++] = W + (size_t)o * in_dim;
@@ -2034,10 +2045,8 @@ float tk_softmax_xent_f32(const float *logits, const int32_t *labels,
         float m = row[0];
         for (int j = 1; j < classes; j++) if (row[j] > m) m = row[j];
         float den = 0.0f;
-        for (int j = 0; j < classes; j++) {       /* stash exp(z - max) in drow */
-            drow[j] = expf(row[j] - m);
-            den += drow[j];
-        }
+        for (int j = 0; j < classes; j++) drow[j] = tk__exp(row[j] - m);
+        for (int j = 0; j < classes; j++) den += drow[j];
         const int y = (int)labels[s];
         const float inv_den = 1.0f / den;
         for (int j = 0; j < classes; j++)

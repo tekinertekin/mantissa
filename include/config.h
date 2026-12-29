@@ -67,12 +67,9 @@
 #define TK_USE_STOCHASTIC_ROUNDING 0
 #endif
 
-/* Fast approximate exp/tanh in the activations (sigmoid/tanh/gelu). The exact
- * versions call libm, which does not vectorize -- a rational approximation is
- * ~15x faster over a vector but costs ~2% absolute error. OFF by default
- * (exact, gradient-checkable). Turn on for inference throughput where a small
- * activation error is acceptable. Activations are O(n) vs the layer's O(n^2)
- * matmul, so this only matters for activation-bound workloads. */
+/* A rational approximation of tanh for sigmoid/tanh/gelu, about 2% absolute error.
+ * It dates from when the exact versions called libm and did not vectorize; they do
+ * now (activations.h), and what is left to gain is small. OFF by default. */
 #ifndef TK_FAST_MATH
 #define TK_FAST_MATH 0
 #endif

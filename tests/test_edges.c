@@ -306,6 +306,30 @@ out:
     free(dK); free(db); free(dX); free(dK2); free(db2); free(dX2);
 }
 
+/* tanh and exp are our own (activations.h): every 1021st float against float64. */
+static double ulps(float got, double want) {
+    const float near = fmaxf(fabsf((float)want), 1.17549435e-38f);
+    return fabs(got - want) / (nextafterf(near, INFINITY) - near);
+}
+
+static void test_tanh_exp_accuracy(void) {
+    double worst_tanh = 0.0, worst_exp = 0.0;
+    for (uint64_t bits = 0; bits < (uint64_t)1 << 32; bits += 1021) {
+        const uint32_t b = (uint32_t)bits;
+        float x;
+        memcpy(&x, &b, 4);
+        if (isnan(x)) continue;
+        worst_tanh = fmax(worst_tanh, ulps(tk__tanh(x), tanh(x)));
+        if (x > -87.0f && x < 88.0f) worst_exp = fmax(worst_exp, ulps(tk__exp(x), exp(x)));
+    }
+    check_ok(worst_tanh < 3.0 && worst_exp < 2.0,
+             "tanh within %.1f ulp, exp within %.1f ulp of float64", worst_tanh, worst_exp);
+    check_ok(tk__tanh(INFINITY) == 1.0f && tk__tanh(-INFINITY) == -1.0f
+             && signbit(tk__tanh(-0.0f)) && isnan(tk__tanh(NAN)) && isnan(tk__exp(NAN))
+             && tk__sigmoid(INFINITY) == 1.0f && tk__sigmoid(-INFINITY) < 1e-37f,
+             "tanh and exp at -0, infinity and nan");
+}
+
 int main(void) {
     printf("CNN primitive contract / edge tests (float32):\n");
     test_out_dim_contract();
@@ -315,6 +339,7 @@ int main(void) {
     test_maxpool_whole_input();
     test_maxpool_window_too_large();
     test_thread_determinism();
+    if (!TK_FAST_MATH) test_tanh_exp_accuracy();
     printf("\n%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }
