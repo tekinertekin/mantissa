@@ -1055,6 +1055,93 @@ static void convb_dx_worker(void *pv, int s0, int s1, int worker) {
     }
 }
 
+/* The batch is cut into this many groups of samples. dK is summed per group and
+ * then over groups in order, so its bits depend on the batch but not on which
+ * thread took which group, or on how many threads there are. */
+enum { TK_CONV_GROUPS = 16, TK_CONV_GROUPS_MIN_N = 8 };
+
+typedef struct {
+    const float *X, *Z, *dY, *Kt;
+    float *dK, *dX;
+    float *dKs, *dbs;            /* dK of groups 1.., db of every group */
+    float *dZ, *Ap, *Bp, *B3;    /* scratch, one slice per worker */
+    tk_conv_geom g;
+    int group, mpad;             /* samples per group, out_c rounded up to MR */
+    tk_activation_t act;
+} tk_convb_group_ctx;
+
+/* Samples [s0, s1), one group: the three passes above on a batch of its own. */
+static void convb_group_worker(void *pv, int s0, int s1, int worker) {
+    const tk_convb_group_ctx *c = (const tk_convb_group_ctx *)pv;
+    const size_t in = (size_t)s0 * c->g.in_sz, out = (size_t)s0 * c->g.out_sz;
+    const size_t ksz = (size_t)c->g.out_c * c->g.kdim, w = (size_t)worker;
+    const int id = s0 / c->group;
+    float *dK = id == 0 ? c->dK : c->dKs + (size_t)(id - 1) * ksz;
+    float *db = c->dbs + (size_t)id * c->g.out_c;
+    float *dZ = c->dZ + w * c->group * c->g.out_sz;
+    tk_conv_geom g = c->g;
+    g.n = s1 - s0;
+    g.ncols = (long)g.n * g.npatch;
+
+    memset(db, 0, (size_t)g.out_c * sizeof(float));
+    tk_convb_dz_ctx dz = { c->Z + out, c->dY + out, dZ, db, g, c->act };
+    convb_dz_worker(&dz, 0, g.n, 0);
+
+    memset(dK, 0, ksz * sizeof(float));
+    const int nchunks = (int)((g.ncols + TK_CONV_JC - 1) / TK_CONV_JC);
+    tk_convb_dk_ctx dk = { c->X + in, dZ, dK, NULL,
+                           c->Ap + w * c->mpad * TK_CONV_JC,
+                           c->Bp + w * TK_CONV_PB * TK_CONV_NR * TK_CONV_JC,
+                           g, TK_CONV_JC, nchunks, c->mpad };
+    convb_dk_worker(&dk, 0, nchunks, 0);
+
+    if (!c->dX) return;
+    tk_convb_dx_ctx dx = { dZ, c->Kt, c->dX + in,
+                           c->B3 + w * g.out_c * TK_CONV_NR, g };
+    convb_dx_worker(&dx, 0, g.n, 0);
+}
+
+/* Backward in one wake-up instead of the three of conv_bwd_gemm. Returns 0 if
+ * scratch allocation failed. */
+static int conv_bwd_groups(const float *X, const float *K, const float *Z,
+                           const float *dY, float *dK, float *db, float *dX,
+                           const tk_conv_geom *g, tk_activation_t act, int T) {
+    const int MR = TK_CONV_MR, NR = TK_CONV_NR;
+    const int mpad = (g->out_c + MR - 1) / MR * MR;
+    const int group = (g->n + TK_CONV_GROUPS - 1) / TK_CONV_GROUPS;
+    const int groups = (g->n + group - 1) / group;
+    const size_t ksz = (size_t)g->out_c * g->kdim;
+
+    float *dZ  = malloc((size_t)T * group * g->out_sz * sizeof(float));
+    float *dKs = malloc(((groups - 1) * ksz + (size_t)groups * g->out_c) * sizeof(float));
+    float *Ap  = malloc((size_t)T * (mpad + TK_CONV_PB * NR) * TK_CONV_JC * sizeof(float));
+    float *Kt = NULL, *B3 = NULL;
+    if (dX) {
+        Kt = malloc((size_t)((g->kdim + MR - 1) / MR) * MR * g->out_c * sizeof(float));
+        B3 = malloc((size_t)T * g->out_c * NR * sizeof(float));
+    }
+    const int ok = dZ && dKs && Ap && (!dX || (Kt && B3));
+    if (ok) {
+        if (dX) convb_pack_Kt(K, Kt, g->out_c, g->kdim);
+        float *dbs = dKs + (groups - 1) * ksz;
+        tk_convb_group_ctx c = { X, Z, dY, Kt, dK, dX, dKs, dbs, dZ, Ap,
+                                 Ap + (size_t)T * mpad * TK_CONV_JC, B3,
+                                 *g, group, mpad, act };
+        tk_parallel_for_shared(g->n, group, T, convb_group_worker, &c);
+        for (int i = 0; i < groups - 1; i++) {
+            const float *restrict part = dKs + (size_t)i * ksz;
+            for (size_t k = 0; k < ksz; k++) dK[k] += part[k];
+        }
+        if (db) {
+            memcpy(db, dbs, (size_t)g->out_c * sizeof(float));
+            for (int i = 1; i < groups; i++)
+                for (int o = 0; o < g->out_c; o++) db[o] += dbs[(size_t)i * g->out_c + o];
+        }
+    }
+    free(dZ); free(dKs); free(Ap); free(Kt); free(B3);
+    return ok;
+}
+
 /* Whole-batch GEMM backward. Returns 0 if scratch allocation failed (caller
  * falls back to the per-sample path). */
 static int conv_bwd_gemm(const float *X, const float *K, const float *Z,
@@ -1353,6 +1440,11 @@ void tk_conv2d_backward_f32(const float *X, const float *K, const float *Z,
         const tk_conv_geom g = conv_geom(n, in_c, in_h, in_w, out_c, kh, kw,
                                          stride, pad, oh, ow);
         const int Tg = tk_threads_for(work, TK_MT_FULL_CONV);
+        if (Tg > 1 && n >= TK_CONV_GROUPS_MIN_N
+            && kdim < TK_CONV_TAP_SPLIT * Tg
+            && conv_bwd_groups(X, K, Z, dY, dK, db, dX, &g,
+                               (tk_activation_t)act, Tg))
+            return;
         if (conv_bwd_gemm(X, K, Z, dY, dK, db, dX, &g,
                           (tk_activation_t)act, Tg))
             return;                               /* else: alloc failed, fall through */
