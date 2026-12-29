@@ -20,10 +20,15 @@ void tk_parallel_for_n(int n, int grain, int threads, tk_row_fn fn, void *ctx) {
     (void)grain; (void)threads;
     fn(ctx, 0, n, 0);
 }
+void tk_parallel_for_shared(int n, int grain, int threads, tk_row_fn fn, void *ctx) {
+    (void)grain; (void)threads;
+    fn(ctx, 0, n, 0);
+}
 int  tk_num_threads(void) { return 1; }
 #else
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <stdlib.h>
 
@@ -166,6 +171,35 @@ void tk_parallel_for_n(int n, int grain, int threads, tk_row_fn fn, void *ctx) {
     while (g_pending > 0) pthread_cond_wait(&g_done, &g_lock);
     pthread_mutex_unlock(&g_lock);
     pthread_mutex_unlock(&g_dispatch);
+}
+
+typedef struct {
+    tk_row_fn fn;
+    void *ctx;
+    atomic_int next;                                 /* first row nobody has taken */
+    int n, grain;
+} tk_shared_job;
+
+static void take_rows(void *p, int begin, int end, int worker) {
+    (void)begin; (void)end;
+    tk_shared_job *job = (tk_shared_job *)p;
+    for (;;) {
+        const int b = atomic_fetch_add_explicit(&job->next, job->grain,
+                                                memory_order_relaxed);
+        if (b >= job->n) return;
+        const int left = job->n - b;
+        job->fn(job->ctx, b, b + (left < job->grain ? left : job->grain), worker);
+    }
+}
+
+void tk_parallel_for_shared(int n, int grain, int threads, tk_row_fn fn, void *ctx) {
+    if (grain < 1) grain = 1;
+    const int units = n / grain + (n % grain != 0);
+    if (threads > units) threads = units;
+    if (threads <= 1) { fn(ctx, 0, n, 0); return; }
+    tk_shared_job job = { .fn = fn, .ctx = ctx, .n = n, .grain = grain };
+    atomic_init(&job.next, 0);
+    tk_parallel_for_n(threads, 1, threads, take_rows, &job);   /* one loop each */
 }
 
 #endif /* TK_HAVE_PTHREADS */

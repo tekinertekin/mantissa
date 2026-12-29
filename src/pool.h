@@ -20,6 +20,11 @@ void tk_parallel_for(int n, tk_row_fn fn, void *ctx);
  * at multiples of `grain` so blocked kernels do not get a ragged edge each. */
 void tk_parallel_for_n(int n, int grain, int threads, tk_row_fn fn, void *ctx);
 
+/* Same workers, but they take `grain` rows at a time from a shared counter, so a
+ * fast core does more of the job than a slow one and fn may run several times per
+ * worker. Only for jobs whose result does not depend on who ran which rows. */
+void tk_parallel_for_shared(int n, int grain, int threads, tk_row_fn fn, void *ctx);
+
 /* How many workers a job of `work` MACs is worth: 1 below TK_MT_MIN_WORK, up to
  * TK_MT_SMALL below `full`, the whole pool from there. */
 int tk_threads_for(size_t work, size_t full);

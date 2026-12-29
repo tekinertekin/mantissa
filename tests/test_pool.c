@@ -26,6 +26,21 @@ static int covered_once(void) {
     return 1;
 }
 
+static int shared_covers(int n, int grain, int threads) {
+    memset(hits, 0, sizeof hits);
+    tk_parallel_for_shared(n, grain, threads, mark, NULL);
+    for (int i = 0; i < N; i++) if (hits[i] != (i < n)) return 0;
+    return 1;
+}
+static int shared_once(void) {
+    for (int threads = 1; threads <= 12; threads++)
+        for (int grain = 1; grain <= 65; grain += 8)
+            if (!shared_covers(N, grain, threads) || !shared_covers(N - 1, grain, threads)
+                || !shared_covers(1, grain, threads) || !shared_covers(0, grain, threads))
+                return 0;
+    return 1;
+}
+
 static int in_child(int (*body)(void)) {
     fflush(stdout);
     const pid_t pid = fork();
@@ -57,6 +72,7 @@ int main(void) {
         printf("  [%s] %s\n", ok ? "OK" : "!!", msg); } while (0)
     printf("thread pool (%d threads):\n", tk_num_threads());
     T(covered_once(), "every index runs exactly once");
+    T(shared_once(), "also when rows are taken from a shared counter");
     T(in_child(covered_once), "a forked child builds its own pool");
     T(covered_once(), "the parent's pool still works after the fork");
     T(in_child(grandchild), "so does a child of the child");
