@@ -1229,7 +1229,8 @@ static void conv_single_dx(const float *K, const float *dZ, float *dX,
 
 /* The batch is cut into this many groups of samples. dK is summed per group and
  * then over groups in order, so its bits depend on the batch but not on which
- * thread took which group, or on how many threads there are. */
+ * thread took which group, or on how many there are from two up. One thread adds
+ * everything in a single pass. */
 enum { TK_CONV_GROUPS = 16, TK_CONV_GROUPS_MIN_N = 8 };
 
 typedef struct {

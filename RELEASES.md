@@ -32,8 +32,8 @@ shapes that the downstream packages actually train.
   stride 1 could write past a short run, so some widths gave wrong outputs.
 - **fp4 clamps very large values to 6.** Above about 1.3e8 it stored 0.
 - **The rounding of batched convolution gradients moved** by up to 4e-7 of the
-  largest entry. In return it no longer depends on the thread count for batches of
-  eight or more, except in layers with very many taps.
+  largest entry. In return it is the same for any number of threads from two up, for
+  batches of eight or more, except in layers with very many taps.
 
 - **The MNIST demo trains with softmax cross-entropy** on mini-batches and reaches
   91.36%, in 0.2 s. It used to stall at 79.57%, and the README's table had been

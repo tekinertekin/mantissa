@@ -525,8 +525,9 @@ on a batch of one.
 **Backward runs in one wake-up.** The three passes (dZ, dK, dX) used to be three
 jobs with a join after each. For batches of eight or more the batch is now cut into
 16 groups of samples; whoever takes a group runs all three passes on it. `dK` and
-`db` are summed per group and then over the groups in order, so they no longer
-depend on the number of threads, and dZ needs scratch for one group per thread
+`db` are summed per group and then over the groups in order, so they are
+the same for two threads and for ten (one thread adds everything in a single pass,
+up to 5e-7 away), and dZ needs scratch for one group per thread
 instead of the whole batch. Against that stand 15 private copies of `dK` instead of
 nine, which is why layers with many taps (≥ 96 per thread) keep the older split.
 Layers take 0.67 to 0.93 of the time, LeNet training 0.84, the denoising
