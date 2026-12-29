@@ -18,8 +18,8 @@ size of a weight is worth nearly as much as halving the runtime.
 
 It is dependency-free C11 with hand-written NEON and runtime-dispatched AVX2
 kernels in one portable binary, a thread pool, and a `ctypes` Python layer. On an
-Apple M4 or later, batched float32 dense layers use the matrix unit (Arm SME2). It
-runs on the **CPU** today.
+Apple M4 or later, batched float32 dense layers use the
+[matrix unit](#the-matrix-unit-arm-sme2). It runs on the **CPU** today.
 
 **Roadmap** (not yet implemented): a GPU backend, and the sequence models the
 same primitive already implies — word2vec, GRU/LSTM, and transformer-shaped
@@ -233,10 +233,9 @@ sit close enough that their order swaps between runs.
 The forward pass is register-blocked (4 output rows share each `x` load and run
 4 independent FMA chains), with explicit SIMD FMA kernels — **NEON** on arm64,
 **AVX2** on x86-64 (runtime-dispatched via `__builtin_cpu_supports`, scalar
-fallback on older CPUs). The float32 dense layers that the CNN and MLP packages train
-with go to the **SME2** matrix unit where there is one: 0.41 of the time for a
-higgs-sized network ([DESIGN.md](docs/DESIGN.md)). **bfloat16 leads on both axes**: it moves half the bytes
-of float32 for the same FMAs.
+fallback on older CPUs). **bfloat16 leads on both axes**: it moves half the bytes
+of float32 for the same FMAs. Batched float32 layers can do better still on an M4:
+see [the matrix unit](#the-matrix-unit-arm-sme2).
 
 The one-byte formats are still conversion-bound rather than bandwidth-bound, but
 two of the three now have a vectorised read of their own: tekin8 because its
@@ -278,6 +277,69 @@ API (`tk_act_resolve`) is reserved for genuinely pluggable dispatch. The
 `step`/`sign`/`relu` kernels themselves are branchless (sign-bit read, compare-and-select,
 `copysign`), each picked by benchmark over the obvious comparison. *Measure,
 don't assume.*
+
+## The matrix unit (Arm SME2)
+
+Next to its cores, an Apple M4 has a unit built for multiplying matrices.
+Until the M4, only Apple's own Accelerate library could use it. Now it speaks a public
+instruction set, Arm's Scalable Matrix Extension, and mantissa runs its larger
+float32 dense layers there.
+
+A NEON instruction multiplies 4 pairs of numbers. One SME instruction, `FMOPA`, takes
+two vectors of 16, multiplies every element of one with every element of the other
+and adds the 256 products to a 16×16 tile inside the unit:
+
+```
+              x[0..15]
+            ┌──────────┐
+   y[0..15] │ += y · x │   256 multiply-adds, one instruction
+            └──────────┘
+```
+
+A matrix product is a sum of such outer products, and a dense layer is three of them:
+the output, the gradient of the weights and the gradient of the input.
+
+**What it brings.** Time per call against mantissa's own NEON kernels, batch of 32:
+
+| layer | forward | backward |
+|---|:-:|:-:|
+| 784 → 64, one thread each | **5.4× faster** | **8.0× faster** |
+| 320 → 256, one thread each | **7.7× faster** | **9.6× faster** |
+| 784 → 64, against NEON on 10 threads | **3.2× faster** | **3.7× faster** |
+| 320 → 256, against NEON on 10 threads | **3.3× faster** | **3.4× faster** |
+
+And whole training runs, where there is more to do than multiply:
+
+| training | NEON | matrix unit | |
+|---|--:|--:|:-:|
+| higgsml, 30 → 300 → 200 → 100 → 2 | 136 ms | 56 ms | **2.4×** |
+| mnist_flat, 784 → 64 → 32 → 10 | 32 ms | 19 ms | **1.7×** |
+| character RNN, 256 units | 1.40 s | 0.87 s | **1.6×** |
+| LeNet-5 (only its dense layers) | 159 ms | 146 ms | **1.1×** |
+
+The RNN then spent much of its time in `tanh`, so exp and tanh were rewritten to
+vectorize as well; with that it takes 0.53 s.
+
+**When it is used.** There is nothing to configure. The library asks the CPU once, and
+uses the unit for `tk_linear_forward_batch_f32` and `tk_linear_backward_batch_f32`
+(`linear_forward_batch` and `linear_backward_batch` in a Python `Session`) from about
+32,000 multiplications per call. Below that, carrying the data there and back costs
+more than it saves. One thread fills the unit, so these calls do not wake the thread
+pool.
+
+**What it does not do.** Convolutions, the narrow storage formats and single-sample
+layers still run on NEON. SME is compiled in on Apple only, because no other processor
+that has it has been tested; every other machine uses the kernels it always did.
+Results agree with NEON to about 1e-6, not bit for bit. `MANTISSA_SME=0` in the
+environment turns the unit off, to compare or to reproduce older numbers. To see
+whether a Mac has it:
+
+```sh
+sysctl hw.optional.arm.FEAT_SME2      # 1: yes
+```
+
+The code is one file, [`src/sme.c`](src/sme.c). How the thresholds were found, and what
+did not help, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Mixed architectures
 
@@ -476,7 +538,8 @@ will reuse the same gradient and optimizer pieces.
 
 ```
 include/   config, dtypes + conversions, activations, ops, loss, backprop, conv, pool
-src/       implementations (conv.c: the float32 CNN family — conv2d, maxpool, softmax-xent)
+src/       implementations (conv.c: the float32 CNN family — conv2d, maxpool, softmax-xent;
+           sme.c: dense layers on the M4's matrix unit)
 tests/     forward round-trip checks (7 formats) + backprop & conv gradient checks
 examples/  perceptron, mixed-MLP, XOR training
 bench/     GEMV + activation-dispatch benchmark, conv shapes (benchconv)
