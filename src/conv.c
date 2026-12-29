@@ -1430,6 +1430,9 @@ void tk_conv2d_forward_f32(const float *X, const float *K, const float *bias,
     const int oh = tk_conv2d_out_dim(in_h, kh, stride, pad);
     const int ow = tk_conv2d_out_dim(in_w, kw, stride, pad);
     if (n <= 0 || in_c <= 0 || out_c <= 0 || oh <= 0 || ow <= 0) return;
+    if (tk_sme_conv_forward(X, K, bias, Z, Y, n, in_c, in_h, in_w, out_c, kh, kw,
+                            stride, pad, act))
+        return;
     const int npatch = oh * ow, kdim = in_c * kh * kw;
     const size_t work = (size_t)n * out_c * npatch * kdim;   /* MACs per call */
 
@@ -1619,6 +1622,9 @@ void tk_conv2d_backward_f32(const float *X, const float *K, const float *Z,
             memset(dX, 0, (size_t)n * in_c * in_h * in_w * sizeof(float));
         return;
     }
+    if (tk_sme_conv_backward(X, K, Z, dY, dK, db, dX, n, in_c, in_h, in_w, out_c, kh, kw,
+                             stride, pad, act))
+        return;
 
     const size_t work = (size_t)n * out_c * npatch * kdim;
 
