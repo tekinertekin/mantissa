@@ -693,6 +693,8 @@ static void test_conv_batch_reference(void) {
         { 3, 33, 6, 15, 40, 3, 3, 1, TK_ACT_RELU },  { 17, 7, 11, 13, 8, 3, 3, 0, TK_ACT_SIGMOID },
         { 2, 40, 10, 47, 70, 1, 1, 0, TK_ACT_RELU }, { 4, 3, 16, 18, 20, 5, 5, 2, TK_ACT_RELU },
         { 6, 12, 13, 17, 24, 2, 4, 1, TK_ACT_RELU }, { 10, 6, 8, 31, 15, 5, 5, 4, TK_ACT_TANH },
+        { 9, 1, 19, 28, 6, 5, 5, 2, TK_ACT_RELU },   { 5, 3, 12, 19, 8, 3, 3, 1, TK_ACT_RELU },
+        { 3, 16, 9, 21, 1, 3, 3, 1, TK_ACT_RELU },   { 2, 2, 5, 40, 3, 35, 35, 34, TK_ACT_RELU },
     };
     float worst = 0.0f;
     int guard_ok = 1, act_ok = 1, null_ok = 1;
