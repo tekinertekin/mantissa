@@ -2039,6 +2039,29 @@ void tk_linear_backward_batch_f32(const float *W, const float *X,
         linb_bwd_dx(W, Z, dY, dX, 0, n, out_dim, in_dim, (tk_activation_t)act);
 }
 
+/* Eight running values instead of one: the compiler may not reorder a plain maximum
+ * or sum, so it computes them one by one. A nan may get lost in the maximum, but not
+ * in the sum of the exponentials. */
+static float row_max(const float *x, int n) {
+    float v[8], m = x[0];
+    for (int l = 0; l < 8; l++) v[l] = m;
+    int j = 0;
+    for (; j + 8 <= n; j += 8)
+        for (int l = 0; l < 8; l++) v[l] = x[j + l] > v[l] ? x[j + l] : v[l];
+    for (int l = 0; l < 8; l++) if (v[l] > m) m = v[l];
+    for (; j < n; j++) if (x[j] > m) m = x[j];
+    return m;
+}
+static float row_sum(const float *x, int n) {
+    float v[8] = { 0 }, sum = 0.0f;
+    int j = 0;
+    for (; j + 8 <= n; j += 8)
+        for (int l = 0; l < 8; l++) v[l] += x[j + l];
+    for (int l = 0; l < 8; l++) sum += v[l];
+    for (; j < n; j++) sum += x[j];
+    return sum;
+}
+
 float tk_softmax_xent_f32(const float *logits, const int32_t *labels,
                           float *dlogits, int n, int classes) {
     if (n <= 0 || classes <= 0) return 0.0f;
@@ -2049,15 +2072,12 @@ float tk_softmax_xent_f32(const float *logits, const int32_t *labels,
     for (int s = 0; s < n; s++) {
         const float *restrict row = logits + (size_t)s * classes;
         float *restrict drow = dlogits + (size_t)s * classes;
-        float m = row[0];
-        for (int j = 1; j < classes; j++) if (row[j] > m) m = row[j];
-        float den = 0.0f;
+        const float m = row_max(row, classes);
         for (int j = 0; j < classes; j++) drow[j] = tk__exp(row[j] - m);
-        for (int j = 0; j < classes; j++) den += drow[j];
+        const float den = row_sum(drow, classes), scale = invn / den;
         const int y = (int)labels[s];
-        const float inv_den = 1.0f / den;
-        for (int j = 0; j < classes; j++)
-            drow[j] = (drow[j] * inv_den - (j == y ? 1.0f : 0.0f)) * invn;
+        for (int j = 0; j < classes; j++) drow[j] *= scale;
+        drow[y] -= invn;
         sum += (double)(logf(den) - (row[y] - m));
     }
     return (float)(sum / n);
