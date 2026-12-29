@@ -1580,20 +1580,36 @@ void tk_maxpool2d_f32(const float *X, float *Y, int32_t *argmax,
     else       pool_worker(&ctx, 0, n * c, 0);
 }
 
+typedef struct {
+    const float *dY;
+    const int32_t *argmax;
+    float *dX;
+    size_t ipix, opix;           /* pixels per input and output plane */
+} tk_pool_bwd_ctx;
+
+static void pool_bwd_worker(void *p, int pl0, int pl1, int worker) {
+    (void)worker;
+    const tk_pool_bwd_ctx *c = (const tk_pool_bwd_ctx *)p;
+    for (int pl = pl0; pl < pl1; pl++) {
+        const float *restrict dyp = c->dY + (size_t)pl * c->opix;
+        const int32_t *restrict ap = c->argmax + (size_t)pl * c->opix;
+        float *restrict dxp = c->dX + (size_t)pl * c->ipix;
+        memset(dxp, 0, c->ipix * sizeof(float));
+        for (size_t i = 0; i < c->opix; i++) dxp[ap[i]] += dyp[i];
+    }
+}
+
 void tk_maxpool2d_backward_f32(const float *dY, const int32_t *argmax,
                                float *dX,
                                int n, int c, int in_h, int in_w,
                                int out_h, int out_w) {
     if (n <= 0 || c <= 0 || in_h <= 0 || in_w <= 0) return;
-    const size_t planes = (size_t)n * c, opix = (size_t)out_h * out_w;
-    memset(dX, 0, planes * (size_t)in_h * in_w * sizeof(float));
-    if (out_h <= 0 || out_w <= 0) return;
-    for (size_t pl = 0; pl < planes; pl++) {
-        const float *restrict dyp = dY + pl * opix;
-        const int32_t *restrict ap = argmax + pl * opix;
-        float *restrict dxp = dX + pl * (size_t)in_h * in_w;
-        for (size_t i = 0; i < opix; i++) dxp[ap[i]] += dyp[i];
-    }
+    const size_t ipix = (size_t)in_h * in_w;
+    const size_t opix = out_h > 0 && out_w > 0 ? (size_t)out_h * out_w : 0;
+    tk_pool_bwd_ctx ctx = { dY, argmax, dX, ipix, opix };
+    const int T = tk_threads_for((size_t)n * c * ipix, TK_MT_FULL_DENSE);
+    if (T > 1) tk_parallel_for_n(n * c, 1, T, pool_bwd_worker, &ctx);
+    else       pool_bwd_worker(&ctx, 0, n * c, 0);
 }
 
 /* --- batched float32 dense head ------------------------------------------ */
