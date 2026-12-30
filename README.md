@@ -22,7 +22,7 @@ Apple M4 or later, batched float32 dense and convolution layers use the
 [matrix unit](#the-matrix-unit-arm-sme2). It runs on the **CPU** today.
 
 **Roadmap** (not yet implemented): a GPU backend, and the sequence models the
-same primitive already implies — word2vec, GRU/LSTM, and transformer-shaped
+same primitive already implies — word2vec, LSTM, and transformer-shaped
 work. See [DESIGN.md §3](docs/DESIGN.md) for why `tk_linear_forward` is the
 shared building block of all of them.
 
