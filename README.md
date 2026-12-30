@@ -115,6 +115,7 @@ on — ⭐ marks where you are, and every other name links to its repo.
       - [mantissa-embed](https://github.com/tekinertekin/mantissa-embed) — CNN metric learning (image embeddings for similarity & retrieval)
     - [mantissa-mlp](https://github.com/tekinertekin/mantissa-mlp) — multilayer perceptrons, fully-connected nets
     - [mantissa-rnn](https://github.com/tekinertekin/mantissa-rnn) — a simple recurrent network for sequences
+      - [mantissa-gru](https://github.com/tekinertekin/mantissa-gru) — a gated recurrent unit
 
 
 ## How it works
@@ -546,8 +547,8 @@ softmax-cross-entropy and plain-f32 SGD — the full CNN training family,
 gradient-checked (`make testconv`) and benched at LeNet-5/VGG shapes
 (`make benchconv`; VGG 64→64@3×3 forward ~470 GFLOP/s threaded on M4). This
 family is deliberately pure float32; narrow-storage conv stays on the roadmap. The tanh
-recurrence of [mantissa-rnn](https://github.com/tekinertekin/mantissa-rnn) (`rnn.h`)
-is built from the same dense pieces.
+recurrence of [mantissa-rnn](https://github.com/tekinertekin/mantissa-rnn) and the gated
+one of [mantissa-gru](https://github.com/tekinertekin/mantissa-gru) (`rnn.h`) are built from the same dense pieces.
 
 ## Project layout
 
