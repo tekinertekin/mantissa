@@ -325,13 +325,13 @@ And whole training runs, where there is more to do than multiply:
 
 | training | NEON | matrix unit | |
 |---|--:|--:|:-:|
-| higgsml, 30 → 300 → 200 → 100 → 2 | 128 ms | 44 ms | **2.9×** |
-| mnist_flat, 784 → 64 → 32 → 10 | 32 ms | 16 ms | **2.0×** |
-| character RNN, 256 units | 0.70 s | 0.13 s | **5.3×** |
-| character GRU, 256 units | 1.62 s | 0.33 s | **4.9×** |
-| LeNet-5 | 161 ms | 67 ms | **2.4×** |
-| Mini-VGG | 2.37 s | 0.78 s | **3.1×** |
-| denoising auto-encoder | 493 ms | 187 ms | **2.6×** |
+| higgsml, 30 → 300 → 200 → 100 → 2 | 117 ms | 35 ms | **3.3×** |
+| mnist_flat, 784 → 64 → 32 → 10 | 28 ms | 11 ms | **2.5×** |
+| character RNN, 256 units | 0.70 s | 0.13 s | **5.4×** |
+| character GRU, 256 units | 1.68 s | 0.33 s | **5.2×** |
+| LeNet-5 | 152 ms | 61 ms | **2.5×** |
+| Mini-VGG | 2.37 s | 0.76 s | **3.1×** |
+| denoising auto-encoder | 484 ms | 192 ms | **2.5×** |
 
 **When it is used.** There is nothing to configure. The library asks the CPU once, and
 uses the unit for the batched dense, convolution and recurrence calls
