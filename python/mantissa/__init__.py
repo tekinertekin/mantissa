@@ -58,6 +58,12 @@ def _as_c_float(seq, n: int, name: str = "buffer"):
     return buf, (lambda: seq.__setitem__(slice(None), buf))
 
 
+def _overlap(a, b):
+    """Two numpy arrays on common memory; one of them is then a view."""
+    return (_np is not None and isinstance(a, _np.ndarray) and isinstance(b, _np.ndarray)
+            and (a.base is not None or b.base is not None) and _np.may_share_memory(a, b))
+
+
 def _bind_c_float(seq, n: int, name: str):
     """Pre-bind `seq` (length n) as a float32 pointer for repeated C calls.
     Zero-copy only: a C-contiguous float32 numpy array or an array('f') —
@@ -1232,6 +1238,10 @@ class PreparedRows:
     def forward(self, x, act: int, out=None):
         """y = act(W @ x + bias)."""
         xc, _ = _as_c_float(x, self.in_dim, "x")
+        if out is x or _overlap(x, out):          # a row would read what others wrote
+            own = (ctypes.c_float * self.in_dim)()
+            ctypes.memmove(own, xc, ctypes.sizeof(own))
+            xc = own
         yc, y_wb = ((ctypes.c_float * self.out_dim)(), None) if out is None \
             else _as_c_float(out, self.out_dim, "out")
         self._lib.tk_linear_forward_rows(self._W, self._scales, xc, self._bias, yc,

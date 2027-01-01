@@ -534,6 +534,21 @@ def test_prepared_from_threads(tk):
                                f"their own results ({sum(wrong)} of {callers * 200} wrong)")
 
 
+def test_prepared_in_place(tk):
+    """out may be x itself, or a view of it: h = layer.forward(h, act, h)."""
+    rng = np.random.default_rng(3)
+    n = 64
+    W = rng.normal(0, 1 / 8, (n, n)).astype(np.float32).ravel()
+    x = rng.normal(0, 1, n).astype(np.float32)
+    for make in (tk.prepare, tk.prepare_rows, tk.prepare_blocked, tk.prepare_int8):
+        layer = make(W, n, n)
+        want = layer.forward(x, TANH, np.empty(n, np.float32))
+        h, v = x.copy(), x.copy()
+        check(np.array_equal(layer.forward(h, TANH, h), want)
+              and np.array_equal(layer.forward(v, TANH, v.reshape(8, 8)).ravel(), want),
+              f"{make.__name__}: the output may overwrite the input")
+
+
 def test_cnn_edges(tk):
     rng = np.random.default_rng(11)
 
@@ -620,6 +635,7 @@ def main():
     test_bce_logits(tk)
     test_prepared_is_a_snapshot(tk)
     test_prepared_from_threads(tk)
+    test_prepared_in_place(tk)
     test_cnn_edges(tk)
     print("FAILED" if failures else "ALL PASSED")
     return 1 if failures else 0
