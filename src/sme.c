@@ -321,21 +321,21 @@ TK_SME static void pad_image(float *P, const float *x, const conv_shape *g) {
     }
 }
 
-/* Tile `t` holds the sums of `rows` channels over `len` pixels: store them, with relu
- * if asked (other activations come later). Rows leave the tile four at a time, one by
- * one took 4x as long. */
-#define PUT_TILE(t, rows, len, at)                                                      \
+/* Tile `t` holds sums over `len` pixels in each of `rows` rows: store row r from `at` +
+ * to[r] on, with relu if asked (other activations come later). Rows leave the tile four at
+ * a time, one by one took 4x as long. */
+#define PUT_TILE(t, rows, len, at, to)                                                  \
     do {                                                                                \
         const svbool_t p_ = svwhilelt_b32_s32(0, len);                                  \
         const svfloat32_t zero_ = svdup_n_f32(0.0f);                                    \
         for (int r_ = 0; r_ < (rows); r_ += 4) {                                        \
             const svfloat32x4_t q_ = svread_hor_za32_f32_vg4(t, (uint32_t)r_);          \
             const int left_ = (rows) - r_;                                              \
-            const size_t to_ = (at) + r_ * plane;                                       \
-            put_row(p_, svget4_f32(q_, 0), zero_, Z, Y, to_, relu);                     \
-            if (left_ > 1) put_row(p_, svget4_f32(q_, 1), zero_, Z, Y, to_ + plane, relu);     \
-            if (left_ > 2) put_row(p_, svget4_f32(q_, 2), zero_, Z, Y, to_ + 2 * plane, relu); \
-            if (left_ > 3) put_row(p_, svget4_f32(q_, 3), zero_, Z, Y, to_ + 3 * plane, relu); \
+            const size_t *to_ = (to) + r_;                                              \
+            put_row(p_, svget4_f32(q_, 0), zero_, Z, Y, (at) + to_[0], relu);           \
+            if (left_ > 1) put_row(p_, svget4_f32(q_, 1), zero_, Z, Y, (at) + to_[1], relu); \
+            if (left_ > 2) put_row(p_, svget4_f32(q_, 2), zero_, Z, Y, (at) + to_[2], relu); \
+            if (left_ > 3) put_row(p_, svget4_f32(q_, 3), zero_, Z, Y, (at) + to_[3], relu); \
         }                                                                               \
     } while (0)
 
@@ -348,12 +348,13 @@ static inline void put_row(svbool_t p, svfloat32_t z, svfloat32_t zero, float *Z
 }
 
 /* `filters` <= 32 output channels against every run. Kp holds tap k of the filters at
- * Kp + 32 k, tap k reads `off[k]` pixels into a run's input. Two tiles of channels by
- * two runs, or with 16 channels at most, one by four. */
+ * Kp + 32 k, tap k reads `off[k]` pixels into a run's input, and filter f stores to[f]
+ * from where the run does. Two tiles of channels by two runs, or with 16 channels at most,
+ * one by four. */
 __arm_new("za") TK_SME
 static void conv_runs(const float *Kp, const float *bias, const int *off, int taps,
                       int filters, const run_of *runs, int nruns,
-                      float *Z, float *Y, size_t plane, int relu, int add) {
+                      float *Z, float *Y, const size_t *to, int relu, int add) {
     const svbool_t all = svptrue_b32();
     const svfloat32_t one = svdup_n_f32(1.0f);
     if (filters > 16) {
@@ -374,11 +375,11 @@ static void conv_runs(const float *Kp, const float *bias, const int *off, int ta
             svmopa_za32_f32_m(2, i1, j0, b1, one);
             svmopa_za32_f32_m(3, i1, j1, b1, one);
             for (int r = 0; add && r < 16; r++) {
-                const float *y = Y + r * plane;
+                const float *y = Y + to[r], *y1 = Y + to[16 + r % low];
                 svld1_hor_za32(0, (uint32_t)r, j0, y + p.at);
                 svld1_hor_za32(1, (uint32_t)r, j1, y + q.at);
-                svld1_hor_za32(2, (uint32_t)r, r < low ? j0 : svpfalse_b(), y + 16 * plane + p.at);
-                svld1_hor_za32(3, (uint32_t)r, r < low ? j1 : svpfalse_b(), y + 16 * plane + q.at);
+                svld1_hor_za32(2, (uint32_t)r, r < low ? j0 : svpfalse_b(), y1 + p.at);
+                svld1_hor_za32(3, (uint32_t)r, r < low ? j1 : svpfalse_b(), y1 + q.at);
             }
             for (int k = 0; k < taps; k++) {
                 const svfloat32x2_t w = svld1_f32_x2(ii, Kp + (size_t)k * TK_SME_NR);
@@ -389,11 +390,11 @@ static void conv_runs(const float *Kp, const float *bias, const int *off, int ta
                 svmopa_za32_f32_m(2, i1, j0, svget2_f32(w, 1), x0);
                 svmopa_za32_f32_m(3, i1, j1, svget2_f32(w, 1), x1);
             }
-            PUT_TILE(0, 16, p.len, p.at);
-            PUT_TILE(2, low, p.len, p.at + 16 * plane);
+            PUT_TILE(0, 16, p.len, p.at, to);
+            PUT_TILE(2, low, p.len, p.at, to + 16);
             if (two) {
-                PUT_TILE(1, 16, q.len, q.at);
-                PUT_TILE(3, low, q.len, q.at + 16 * plane);
+                PUT_TILE(1, 16, q.len, q.at, to);
+                PUT_TILE(3, low, q.len, q.at, to + 16);
             }
         }
         return;
@@ -414,7 +415,7 @@ static void conv_runs(const float *Kp, const float *bias, const int *off, int ta
         svmopa_za32_f32_m(2, i0, j2, b0, one);
         svmopa_za32_f32_m(3, i0, j3, b0, one);
         for (int r = 0; add && r < filters; r++) {
-            const float *y = Y + r * plane;
+            const float *y = Y + to[r];
             svld1_hor_za32(0, (uint32_t)r, j0, y + p0.at);
             svld1_hor_za32(1, (uint32_t)r, j1, y + p1.at);
             svld1_hor_za32(2, (uint32_t)r, j2, y + p2.at);
@@ -427,20 +428,30 @@ static void conv_runs(const float *Kp, const float *bias, const int *off, int ta
             svmopa_za32_f32_m(2, i0, j2, w, svld1_f32(j2, p2.x + off[k]));
             svmopa_za32_f32_m(3, i0, j3, w, svld1_f32(j3, p3.x + off[k]));
         }
-        PUT_TILE(0, filters, p0.len, p0.at);
-        if (have > 1) PUT_TILE(1, filters, p1.len, p1.at);
-        if (have > 2) PUT_TILE(2, filters, p2.len, p2.at);
-        if (have > 3) PUT_TILE(3, filters, p3.len, p3.at);
+        PUT_TILE(0, filters, p0.len, p0.at, to);
+        if (have > 1) PUT_TILE(1, filters, p1.len, p1.at, to);
+        if (have > 2) PUT_TILE(2, filters, p2.len, p2.at, to);
+        if (have > 3) PUT_TILE(3, filters, p3.len, p3.at, to);
     }
 }
 
-/* What a convolution keeps between samples. The filters and the offsets are only
- * read, so the workers of one call share them; the image and the runs are a worker's
- * own. */
+/* Few filters would leave most of a tile's 16 rows empty. Then `fold` rows of the image
+ * share it, one below the other: as many as fit and leave no rows over. */
+static int fold_of(int filters, int rows) {
+    int fold = 16 / least(filters, 16);
+    while (rows % fold) fold--;
+    return fold;
+}
+
+/* What a convolution keeps between samples. A panel holds 32 filters, tap by tap, and
+ * their bias after the last tap. The panels and the offsets are only read, so the
+ * workers of one call share them; the image and the runs are a worker's own. */
 typedef struct {
-    float *Kp, *image;           /* filters in panels of 32; padded image or NULL */
+    float *Kp, *image;           /* panels; padded image or NULL */
     int *off;
     run_of *runs;
+    int taps, fold;
+    size_t to[TK_SME_NR];        /* see conv_runs */
 } conv_plan;
 
 static void plan_free_own(conv_plan *p) { free(p->image); free(p->runs); }
@@ -456,52 +467,68 @@ static int plan_own(conv_plan *p, const conv_shape *g) {
 }
 
 /* `turned`: K is laid out for the convolution whose dX this one computes. */
-static int plan_make(conv_plan *p, const float *K, const conv_shape *g, int turned) {
+static int plan_make(conv_plan *p, const float *K, const float *bias, const conv_shape *g,
+                     int turned) {
     const int ph = g->in_h + 2 * g->pad, pw = padded_w(g);
-    const int area = g->kh * g->kw, taps = g->in_c * area;
+    const int area = g->kh * g->kw, fold = p->fold = fold_of(g->out_c, out_h(g));
+    /* the filter of the next row is the same one a row lower */
+    const int seen = area + (fold - 1) * g->kw, taps = p->taps = g->in_c * seen;
+    const size_t panel = (size_t)(taps + 1) * TK_SME_NR;
     const size_t panels = (g->out_c + TK_SME_NR - 1) / TK_SME_NR;
     const int own = plan_own(p, g);
-    p->Kp = scratch(panels * taps * TK_SME_NR);
+    p->Kp = scratch(panels * panel);
     p->off = malloc((size_t)taps * sizeof *p->off);
     if (!own || !p->Kp || !p->off) {
         plan_free(p);
         return 0;
     }
     for (int k = 0; k < taps; k++) {
-        const int c = k / area, y = k % area / g->kw, x = k % g->kw;
+        const int c = k / seen, y = k % seen / g->kw, x = k % g->kw;
         p->off[k] = (c * ph + y) * pw + x;
     }
+    if (fold > 1) memset(p->Kp, 0, panel * sizeof(float));
     for (int o = 0; o < g->out_c; o += TK_SME_NR) {
         const int no = least(TK_SME_NR, g->out_c - o);
-        float *panel = p->Kp + (size_t)o * taps;
-        if (!turned) {
-            transpose(K + (size_t)o * taps, taps, panel, TK_SME_NR, no, taps);
+        float *P = p->Kp + (size_t)o * (taps + 1);
+        float *B = P + (size_t)taps * TK_SME_NR;
+        for (int i = 0; i < no * fold; i++) B[i] = bias ? bias[o + i % no] : 0.0f;
+        if (!turned && fold == 1) {
+            transpose(K + (size_t)o * taps, taps, P, TK_SME_NR, no, taps);
             continue;
         }
-        for (int k = 0; k < taps; k++)
-            for (int i = 0; i < no; i++)
-                panel[(size_t)k * TK_SME_NR + i] =
-                    K[((size_t)(k / area) * g->out_c + o + i) * area + area - 1 - k % area];
+        for (int c = 0; c < g->in_c; c++)
+            for (int at = 0; at < area; at++) {
+                const float *k = turned ? K + ((size_t)c * g->out_c + o + 1) * area - 1 - at
+                                        : K + (size_t)c * area + at;
+                const size_t next = turned ? area : (size_t)g->in_c * area;
+                float *to = P + (size_t)(c * seen + at) * TK_SME_NR;
+                for (int r = 0; r < fold; r++, to += (size_t)g->kw * TK_SME_NR + no)
+                    for (int i = 0; i < no; i++) to[i] = k[i * next];
+            }
     }
+    const size_t plane = (size_t)out_h(g) * out_w(g);
+    const int each = fold > 1 ? g->out_c : TK_SME_NR;        /* filters before the next row */
+    for (int r = 0; r < TK_SME_NR; r++)
+        p->to[r] = r % each * plane + (size_t)(r / each) * out_w(g);
     return 1;
 }
 
 /* One image. Z may be NULL. */
 static void conv_image(const conv_plan *p, const conv_shape *g, const float *x,
-                       const float *bias, float *Z, float *Y, int relu) {
-    const int oh = out_h(g), ow = out_w(g), pw = padded_w(g);
-    const int taps = g->in_c * g->kh * g->kw;
+                       float *Z, float *Y, int relu) {
+    const int oh = out_h(g), ow = out_w(g), pw = padded_w(g), fold = p->fold;
     const size_t plane = (size_t)oh * ow;
     if (g->pad) { pad_image(p->image + lead(g), x, g); x = p->image + lead(g); }
     int nruns = 0;
-    for (int i = 0; i < oh; i++)
+    for (int i = 0; i < oh; i += fold)
         for (int j = 0; j < ow; j += TK_SME_RUN)
             p->runs[nruns++] = (run_of){ x + (size_t)i * pw + j, (size_t)i * ow + j,
                                          least(TK_SME_RUN, ow - j) };
-    for (int o = 0; o < g->out_c; o += TK_SME_NR)
-        conv_runs(p->Kp + (size_t)o * taps, bias ? bias + o : NULL, p->off, taps,
-                  least(TK_SME_NR, g->out_c - o), p->runs, nruns,
-                  Z ? Z + o * plane : NULL, Y + o * plane, plane, relu, 0);
+    for (int o = 0; o < g->out_c; o += TK_SME_NR) {
+        const float *P = p->Kp + (size_t)o * (p->taps + 1), *bias = P + (size_t)p->taps * TK_SME_NR;
+        conv_runs(P, bias, p->off, p->taps, least(TK_SME_NR, (g->out_c - o) * fold),
+                  p->runs, nruns, Z ? Z + o * plane : NULL, Y + o * plane, p->to, relu, 0);
+    }
 }
 
 typedef struct { float *y; size_t row; int act; } activate_ctx;
@@ -514,7 +541,7 @@ static void activate_rows(void *p, int r0, int r1, int worker) {
 
 typedef struct {
     const conv_shape *g;
-    const float *X, *K, *bias;
+    const float *X;
     float *Z, *Y;
     const conv_plan *plans;      /* one per worker */
     int relu;
@@ -526,7 +553,7 @@ static void conv_images(void *p, int s0, int s1, int worker) {
     const size_t in = (size_t)g->in_c * g->in_h * g->in_w;
     const size_t out = (size_t)g->out_c * out_h(g) * out_w(g);
     for (int s = s0; s < s1; s++)
-        conv_image(&c->plans[worker], g, c->X + s * in, c->bias,
+        conv_image(&c->plans[worker], g, c->X + s * in,
                    c->Z ? c->Z + s * out : NULL, c->Y + s * out, c->relu);
 }
 
@@ -541,12 +568,12 @@ int tk_sme_conv_forward(const float *X, const float *K, const float *bias,
     int have = 1;
     if (tk_threads_for((size_t)n * out * in_c * kh * kw, 1) == 1) threads = 1;
     threads = least(least(threads, n), TK_SME_THREADS);
-    if (!plan_make(&plans[0], K, &g, 0)) return 0;
+    if (!plan_make(&plans[0], K, bias, &g, 0)) return 0;
     for (; have < threads; have++) {
         plans[have] = plans[0];                  /* the same filters and offsets */
         if (!plan_own(&plans[have], &g)) { plan_free_own(&plans[have]); break; }
     }
-    images_ctx c = { &g, X, K, bias, Z, Y, plans, act == TK_ACT_RELU };
+    images_ctx c = { &g, X, Z, Y, plans, act == TK_ACT_RELU };
     if (have > 1) tk_parallel_for_shared(n, 1, have, conv_images, &c);
     else          conv_images(&c, 0, n, 0);
     while (have > 1) plan_free_own(&plans[--have]);
@@ -571,6 +598,20 @@ TK_SME static void weave(const float *S, size_t pixels, float *D, int channels) 
         svst1_f32_x4(svwhilelt_c32_u64(4 * i, 4 * pixels, 4), D + 4 * i,
                      svzip_f32_x4(svcreate4_f32(a, b, c, d)));
     }
+}
+
+/* Channels last, for the gradient: a step takes the pixels of `fold` rows of dZ. */
+__arm_new("za") TK_SME
+static void fold_rows(const float *dZ, float *D, int channels, int h, int w, int fold) {
+    const svbool_t all = svptrue_b32();
+    for (int i = 0; i < h; i += fold)
+        for (int j = 0; j < w; j += (int)svcntw()) {
+            for (int r = 0; r < fold * channels; r++)
+                svld1_hor_za32(0, (uint32_t)r, svwhilelt_b32_s32(j, w),
+                               dZ + ((size_t)(r % channels) * h + i + r / channels) * w + j);
+            for (int c = 0; c < least((int)svcntw(), w - j); c++, D += TK_SME_NR)
+                svst1_ver_za32(0, (uint32_t)c, all, D);
+        }
 }
 
 /* dZ = dY act'(Z) for one image, and its sum per channel added to db. */
@@ -613,17 +654,18 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
     /* With the channels last, a kernel row over a pixel is kw * in_c floats side by side,
      * cut into runs of 16. dK is a sum over pixels of (dZ in 32 channels) x (such a run):
      * conv_runs again, with pixels for taps. */
-    const int cuts = (kw * last + TK_SME_RUN - 1) / TK_SME_RUN, nruns = kh * cuts;
-    const size_t line = (size_t)nruns * TK_SME_RUN;
+    const int fold = fold_of(out_c, oh), wide = fold * out_c, steps = plane / fold;
+    const int cuts = (kw * last + TK_SME_RUN - 1) / TK_SME_RUN, nruns = (kh + fold - 1) * cuts;
+    const size_t line = (size_t)nruns * TK_SME_RUN, row = (size_t)cuts * TK_SME_RUN;
 
     conv_plan plan;
-    if (dX && !plan_make(&plan, K, &back, 1)) return 0;
+    if (dX && !plan_make(&plan, K, NULL, &back, 1)) return 0;
     float *image = scratch(padded_size(&g)), *dZ = scratch(out);
     const size_t spare = lead(&g) + (size_t)pad * last;     /* as in padded_size */
-    float *Xs = scratch(group * xl + spare), *Zl = scratch(group * panels * plane * TK_SME_NR);
-    float *D = scratch(out_c * line);
+    float *Xs = scratch(group * xl + spare), *Zl = scratch(group * panels * steps * TK_SME_NR);
+    float *D = scratch(wide * line);
     run_of *runs = malloc(nruns * sizeof *runs);
-    int *off = malloc((size_t)group * plane * sizeof *off);
+    int *off = malloc((size_t)group * steps * sizeof *off);
     if (!image || !dZ || !Xs || !Zl || !D || !runs || !off) {
         free(image); free(dZ); free(Xs); free(Zl); free(D); free(runs); free(off);
         if (dX) plan_free(&plan);
@@ -632,14 +674,16 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
     float *Xl = Xs + (in_c == 1 ? lead(&g) : 0);        /* one channel is last already */
     memset(image, 0, padded_size(&g) * sizeof(float));
     memset(Xs, 0, (group * xl + spare) * sizeof(float));
-    memset(D, 0, out_c * line * sizeof(float));
+    memset(D, 0, wide * line * sizeof(float));
     if (db) memset(db, 0, (size_t)out_c * sizeof(float));
     for (int r = 0; r < nruns; r++)
         runs[r] = (run_of){ Xl + (size_t)(r / cuts) * pw * last + (size_t)(r % cuts) * TK_SME_RUN,
                             (size_t)r * TK_SME_RUN,
                             least(TK_SME_RUN, kw * last - r % cuts * TK_SME_RUN) };
+    size_t to[TK_SME_NR];
+    for (int r = 0; r < TK_SME_NR; r++) to[r] = r * line;
     for (int s = 0, k = 0; s < group; s++)
-        for (int i = 0; i < oh; i++)
+        for (int i = 0; i < oh; i += fold)
             for (int j = 0; j < ow; j++) off[k++] = (int)(s * xl) + (i * pw + j) * last;
 
     for (int s0 = 0; s0 < n; s0 += group) {
@@ -652,8 +696,9 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
                 dy = dZ;
             }
             slope_image(z, dy, dZ, db, out_c, plane, act == TK_ACT_RELU);
-            if (dX) conv_image(&plan, &back, dZ, NULL, NULL, dX + (s0 + s) * in, 0);
-            for (int o = 0; o < out_c; o += TK_SME_NR)
+            if (dX) conv_image(&plan, &back, dZ, NULL, dX + (s0 + s) * in, 0);
+            if (fold > 1) fold_rows(dZ, Zl + (size_t)s * TK_SME_NR * steps, out_c, oh, ow, fold);
+            else for (int o = 0; o < out_c; o += TK_SME_NR)
                 transpose(dZ + (size_t)o * plane, plane,
                           Zl + ((size_t)o * group + (size_t)s * TK_SME_NR) * plane, TK_SME_NR,
                           least(TK_SME_NR, out_c - o), plane);
@@ -665,14 +710,19 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
             else if (in_c > 1) transpose(x, pixels, Xl + s * xl, in_c, in_c, pixels);
         }
         for (int o = 0; o < out_c; o += TK_SME_NR)
-            conv_runs(Zl + (size_t)o * group * plane, NULL, off, ns * plane,
-                      least(TK_SME_NR, out_c - o), runs, nruns, NULL, D + o * line, line, 0, 1);
+            conv_runs(Zl + (size_t)o * group * steps, NULL, off, ns * steps,
+                      least(TK_SME_NR, wide - o), runs, nruns, NULL, D + o * line, to, 0, 1);
+    }
+    for (int o = out_c; o < wide; o++) {              /* the folded rows, each moved back up */
+        float *restrict sum = D + o % out_c * line;
+        const float *restrict part = D + o * line + o / out_c * row;
+        for (size_t i = 0; i < kh * row; i++) sum[i] += part[i];
     }
     for (int o = 0; o < out_c; o++)
         for (int i = 0; i < in_c; i++)
             for (int y = 0; y < kh; y++)
                 for (int x = 0; x < kw; x++)
-                    *dK++ = D[o * line + (size_t)y * cuts * TK_SME_RUN + (size_t)x * last + i];
+                    *dK++ = D[o * line + y * row + (size_t)x * last + i];
     free(image); free(dZ); free(Xs); free(Zl); free(D); free(runs); free(off);
     if (dX) plan_free(&plan);
     return 1;
