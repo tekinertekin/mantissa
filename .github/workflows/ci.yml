@@ -44,6 +44,7 @@ jobs:
           python -m pip install numpy
           python python/test_binding.py
           python python/test_conv_binding.py
+          python python/test_session_record.py
       # Warnings don't fail the normal build, so rebuild with -Werror. The three
       # SIMD-dispatched float dtypes (f32/fp16/bf16) cover each AVX2 / F16C code
       # path -- fp16 in particular selects a different cpuid helper, and a build

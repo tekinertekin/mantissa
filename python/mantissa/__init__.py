@@ -782,6 +782,68 @@ class Mantissa:
         return Session(self)
 
 
+class Program:
+    """C calls written down by Session.record() and repeated by run(): the same
+    functions on the same converted arguments, with none of the Python in between.
+
+    It keeps the arrays whose pointers it holds alive, so a replay cannot write into
+    freed memory. It cannot know that a caller has put another array in their place:
+    record again after replacing one. Return values are not checked either, so a call
+    that can fail (the recurrences, for want of memory) does not belong in one."""
+
+    __slots__ = ("_calls", "_arrays")
+
+    def __init__(self):
+        self._calls = []
+        self._arrays = []
+
+    def __len__(self):
+        return len(self._calls)
+
+    def run(self):
+        """Repeat the calls in order. Returns what the last one returned."""
+        out = None
+        for fn, args in self._calls:
+            out = fn(*args)
+        return out
+
+
+class _Recording:
+    """Stands in for the library while Session.record() is open."""
+
+    def __init__(self, session, program):
+        self._session, self._lib, self._program = session, session._lib, program
+
+    def __getattr__(self, name):
+        fn = getattr(self._lib, name)
+        if not name.startswith("tk_"):
+            return fn
+
+        def call(*args):
+            # now, not at the end: a view made for this call alone is gone by then
+            self._program._arrays += self._session._arrays_behind(args)
+            self._program._calls.append((fn, args))
+            return fn(*args)
+        return call
+
+
+class _Record:
+    def __init__(self, session):
+        self._session, self._program = session, Program()
+
+    def __enter__(self):
+        s = self._session
+        if isinstance(s._lib, _Recording):
+            raise RuntimeError("Session.record() is already open")
+        s._lib = _Recording(s, self._program)
+        return self._program
+
+    def __exit__(self, *exc):
+        s = self._session
+        s._lib = s._lib._lib
+        return False
+
+
 class Session:
     """The CNN-primitive methods with identity-memoized pointers: same
     signatures, same semantics, but each distinct array's ctypes pointer is
@@ -817,6 +879,24 @@ class Session:
         self._imemo = {}
         self._sweep_at = self._SWEEP_AT
         self._lmemo = {}   # sgd_update_list pointer-array memo
+
+    def record(self):
+        """``with session.record() as program:`` runs the block as usual and writes
+        down every C call it makes. ``program.run()`` then repeats those calls.
+
+        For a training step that makes the same calls on the same buffers every
+        time: the layers and this class cost 2 to 4 µs per call in Python, which
+        is half the time of a small dense network. Only C calls are repeated, so
+        the block must not depend on Python work between them (a mask drawn with
+        numpy, a number that changes from step to step)."""
+        return _Record(self)
+
+    def _arrays_behind(self, args):
+        """The arrays whose pointers are among the arguments of a call being made."""
+        owner = {id(p): (ref,) for memo in (self._fmemo, self._imemo)
+                 for ref, p in memo.values()}
+        owner.update((id(pointers[0]), refs) for refs, pointers in self._lmemo.values())
+        return [ref() for a in args for ref in owner.get(id(a), ())]
 
     @staticmethod
     def _memo_get(memo, arr, n, name):
