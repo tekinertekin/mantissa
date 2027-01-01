@@ -183,21 +183,39 @@ int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
     return 1;
 }
 
-/* dZ = dY relu'(Z) for n samples (Z NULL: dZ is dY itself), and its sum added to db. */
-TK_SME static void slope_rows(const float *Z, const float *dY, float *dZ, float *db, int n, int m) {
-    for (int o = 0; o < m; o += (int)svcntw()) {
-        const svbool_t p = svwhilelt_b32_s32(o, m);
-        svfloat32_t sum = svdup_n_f32(0.0f);
+/* dY where Z is positive, zero elsewhere: relu's part of the chain rule. */
+__attribute__((always_inline, target("sme2")))
+static inline svfloat32_t relu_back(svfloat32_t z, svfloat32_t dy) __arm_streaming {
+    return svsel_f32(svcmple_n_f32(svptrue_b32(), z, 0.0f), svdup_n_f32(0.0f), dy);
+}
+__attribute__((always_inline, target("sme2")))
+static inline svfloat32x4_t relu_back_x4(svfloat32x4_t z, svfloat32x4_t dy) __arm_streaming {
+    return svcreate4_f32(relu_back(svget4_f32(z, 0), svget4_f32(dy, 0)),
+                         relu_back(svget4_f32(z, 1), svget4_f32(dy, 1)),
+                         relu_back(svget4_f32(z, 2), svget4_f32(dy, 2)),
+                         relu_back(svget4_f32(z, 3), svget4_f32(dy, 3)));
+}
+
+/* dZ = dY relu'(Z) for n samples (Z NULL: dZ is dY itself), and its sum added to db. The
+ * sums are kept in ZA: there the unit adds four vectors at the price of one. */
+__arm_new("za") TK_SME
+static void slope_rows(const float *Z, const float *dY, float *dZ, float *db, int n, int m) {
+    for (int o = 0; o < m; o += 4 * (int)svcntw()) {
+        const svcount_t p = svwhilelt_c32_s64(o, m, 4);
+        svzero_za();
         for (int i = 0; i < n; i++) {
             const size_t at = (size_t)i * m + o;
-            svfloat32_t d = svld1_f32(p, dY + at);
+            svfloat32x4_t d = svld1_f32_x4(p, dY + at);
             if (Z) {
-                d = svsel_f32(svcmple_n_f32(p, svld1_f32(p, Z + at), 0.0f), svdup_n_f32(0.0f), d);
-                svst1_f32(p, dZ + at, d);
+                d = relu_back_x4(svld1_f32_x4(p, Z + at), d);
+                svst1_f32_x4(p, dZ + at, d);
             }
-            sum = svadd_f32_x(svptrue_b32(), sum, d);
+            svadd_za32_f32_vg1x4(0, d);
         }
-        if (db) svst1_f32(p, db + o, svadd_f32_m(p, svld1_f32(p, db + o), sum));
+        if (db) {
+            svadd_za32_f32_vg1x4(0, svld1_f32_x4(p, db + o));
+            svst1_f32_x4(p, db + o, svread_za32_f32_vg1x4(0));
+        }
     }
 }
 
@@ -556,22 +574,23 @@ TK_SME static void weave(const float *S, size_t pixels, float *D, int channels) 
 }
 
 /* dZ = dY act'(Z) for one image, and its sum per channel added to db. */
-TK_SME static void slope_image(const float *Z, const float *dY, float *dZ, float *db,
-                               int channels, int plane, int relu) {
-    const int v = (int)svcntw();
-    for (int c = 0; c < channels; c++) {
-        svfloat32_t sum = svdup_n_f32(0.0f);
-        const float *z = Z + (size_t)c * plane, *y = dY + (size_t)c * plane;
-        float *d = dZ + (size_t)c * plane;
-        for (int i = 0; i < plane; i += v) {
-            const svbool_t p = svwhilelt_b32_s32(i, plane);
-            svfloat32_t g = svld1_f32(p, y + i);
-            if (relu) g = svsel_f32(svcmple_n_f32(p, svld1_f32(p, z + i), 0.0f),
-                                    svdup_n_f32(0.0f), g);
-            svst1_f32(p, d + i, g);
-            sum = svadd_f32_m(p, sum, g);
+__arm_new("za") TK_SME
+static void slope_image(const float *Z, const float *dY, float *dZ, float *db,
+                        int channels, int plane, int relu) {
+    const svbool_t all = svptrue_b32();
+    for (int c = 0; c < channels; c++, Z += plane, dY += plane, dZ += plane) {
+        svzero_za();
+        for (int i = 0; i < plane; i += 4 * (int)svcntw()) {
+            const svcount_t p = svwhilelt_c32_s64(i, plane, 4);
+            svfloat32x4_t d = svld1_f32_x4(p, dY + i);
+            if (relu) d = relu_back_x4(svld1_f32_x4(p, Z + i), d);
+            svst1_f32_x4(p, dZ + i, d);
+            svadd_za32_f32_vg1x4(0, d);
         }
-        if (db) db[c] += svaddv_f32(svptrue_b32(), sum);
+        const svfloat32x4_t t = svread_za32_f32_vg1x4(0);
+        if (db) db[c] += svaddv_f32(all, svadd_f32_x(all,
+                             svadd_f32_x(all, svget4_f32(t, 0), svget4_f32(t, 1)),
+                             svadd_f32_x(all, svget4_f32(t, 2), svget4_f32(t, 3))));
     }
 }
 
