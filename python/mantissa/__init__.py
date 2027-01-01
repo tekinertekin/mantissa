@@ -721,6 +721,8 @@ class Mantissa:
                     beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8):
         """Adam (Kingma & Ba, 2015) in place, on C-contiguous float32 numpy
         arrays. mean and square start as zeros; step counts from 1."""
+        if step < 1:
+            raise ValueError(f"step: expected 1 or more, got {step}")
         self._lib.tk_adam_update_f32(
             _bind_c_float(W, n, "W"), _bind_c_float(dW, n, "dW"),
             _bind_c_float(mean, n, "mean"), _bind_c_float(square, n, "square"),
@@ -1007,6 +1009,8 @@ class Session:
 
     def adam_update(self, W, dW, mean, square, n, step, lr,
                     beta1=0.9, beta2=0.999, eps=1e-8):
+        if step < 1:
+            raise ValueError(f"step: expected 1 or more, got {step}")
         self._lib.tk_adam_update_f32(
             self._fp(W, n, "W"), self._fp(dW, n, "dW"), self._fp(mean, n, "mean"),
             self._fp(square, n, "square"), n, step, lr, beta1, beta2, eps)

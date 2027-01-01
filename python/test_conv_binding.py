@@ -185,6 +185,13 @@ def test_dense_softmax_sgd(tk):
         api.adam_update(B, dW, m, s, B.size, 1, 0.01)
         check(np.allclose(B, W0 - 0.01 * np.sign(dW), atol=1e-5),
               f"{name}.adam_update: the first step is the learning rate")
+        try:
+            api.adam_update(B, dW, m, s, B.size, 0, 0.01)
+        except ValueError as e:
+            check(str(e) == "step: expected 1 or more, got 0" and np.isfinite(B).all(),
+                  f"{name}.adam_update: step 0 is refused, the weights are untouched")
+        else:
+            check(False, f"{name}.adam_update: step 0 is refused")
 
 
 def test_rnn(tk):
