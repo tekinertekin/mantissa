@@ -556,8 +556,10 @@ void tk_linear_forward_blocked(const tk_scalar_t *restrict W,
     else       blocked_worker(&c, 0, out_dim, 0);
 }
 
-/* Squared error of a row stored in units of s, sampled so that long rows stay cheap. */
-static float row_error(const float *w, int n, float s) {
+/* Squared error of a row stored in units of s. Long rows are sampled to stay cheap, and
+ * then the peak counts on its own: it is what clips first, or becomes inf where the
+ * type has one, and the sample may step over it. */
+static float row_error(const float *w, int n, float s, float amax) {
     const int step = n / 4096 + 1;
     const float inv = 1.0f / s;
     float e = 0.0f;
@@ -565,7 +567,8 @@ static float row_error(const float *w, int n, float s) {
         const float d = tk_q(w[i] * inv) * s - w[i];
         e += d * d;
     }
-    return e;
+    const float top = tk_q(amax * inv) * s - amax;
+    return step == 1 ? e : e * (float)step + top * top;
 }
 
 /* The peak of a row lands on TK_MAX_MAG, or beyond it where clipping the few largest
@@ -581,9 +584,9 @@ static float row_scale(const float *w, int n) {
     if (!(amax <= 3.4028235e38f)) return amax;               /* nan or inf shows */
     float best = amax / TK_MAX_MAG;
     if (best < 1.0e-37f) return 1.0e-37f;                    /* 1/s must be finite */
-    float least = row_error(w, n, best);
+    float least = row_error(w, n, best, amax);
     for (float over = 1.05f; over < 3.5f; over *= 1.05f) {
-        const float s = amax / (TK_MAX_MAG * over), e = row_error(w, n, s);
+        const float s = amax / (TK_MAX_MAG * over), e = row_error(w, n, s, amax);
         if (s >= 1.0e-37f && e < least) { least = e; best = s; }
     }
     return best;

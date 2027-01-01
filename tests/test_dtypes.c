@@ -546,6 +546,29 @@ static void test_rows_accuracy(void) {
     check_ok(contained, "a zero row gives zero, a nan weight stays in its row");
 }
 
+/* The scale of a long row comes from a sample. The largest weight sits where the sample
+ * does not look and must count all the same: left out, it is clipped, to inf in the
+ * types that have one. */
+static void test_rows_long(void) {
+    enum { N = 5001 };
+    static float w[N];
+    static tk_scalar_t q[N];
+    tk_rng r = tk_rng_seed(0x10A6);
+    float scale;
+    for (int i = 0; i < N; i++) w[i] = 0.1f * (tk_rng_f01(&r) - 0.5f);
+    w[1] = 3.0f;
+    tk_quantize_rows(w, q, &scale, 1, N);
+    const float whole = TK_BLOCK_SCALED ? 3.0f / TK_MAX_MAG : 1.0f;     /* nothing clipped */
+    double err = 0, ref = 0;
+    for (int i = 0; i < N; i++) {
+        const double e = (double)TK_TO_FLOAT(tk_packed_get(q, i)) * scale - w[i];
+        const double f = (double)TK_TO_FLOAT(TK_FROM_FLOAT(w[i] / whole)) * whole - w[i];
+        err += e * e; ref += f * f;
+    }
+    check_ok(err <= 1.05 * ref + 1e-12, "a long row: error %.1e, without clipping %.1e",
+             err, ref);
+}
+
 /* NaN is intentionally NOT canonical: the encoders force a fixed quiet-NaN
  * pattern regardless of the input payload, so a signaling NaN gets quieted
  * rather than round-tripping bit-exact. */
@@ -778,6 +801,7 @@ int main(void) {
     test_all_narrow_patterns();
     test_blocked_accuracy();
     test_rows_accuracy();
+    test_rows_long();
     test_nan_canonicalization();
     test_tie_breaking();
     test_quantize();
