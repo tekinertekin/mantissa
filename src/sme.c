@@ -321,30 +321,35 @@ TK_SME static void pad_image(float *P, const float *x, const conv_shape *g) {
     }
 }
 
-/* Tile `t` holds sums over `len` pixels in each of `rows` rows: store row r from `at` +
- * to[r] on, with relu if asked (other activations come later). Rows leave the tile four at
- * a time, one by one took 4x as long. */
-#define PUT_TILE(t, rows, len, at, to)                                                  \
-    do {                                                                                \
-        const svbool_t p_ = svwhilelt_b32_s32(0, len);                                  \
-        const svfloat32_t zero_ = svdup_n_f32(0.0f);                                    \
-        for (int r_ = 0; r_ < (rows); r_ += 4) {                                        \
-            const svfloat32x4_t q_ = svread_hor_za32_f32_vg4(t, (uint32_t)r_);          \
-            const int left_ = (rows) - r_;                                              \
-            const size_t *to_ = (to) + r_;                                              \
-            put_row(p_, svget4_f32(q_, 0), zero_, Z, Y, (at) + to_[0], relu);           \
-            if (left_ > 1) put_row(p_, svget4_f32(q_, 1), zero_, Z, Y, (at) + to_[1], relu); \
-            if (left_ > 2) put_row(p_, svget4_f32(q_, 2), zero_, Z, Y, (at) + to_[2], relu); \
-            if (left_ > 3) put_row(p_, svget4_f32(q_, 3), zero_, Z, Y, (at) + to_[3], relu); \
-        }                                                                               \
-    } while (0)
+/* Four rows of a tile at once: one by one took 4x as long. */
+#define ROWS(tile, r) svread_hor_za32_f32_vg4(tile, (uint32_t)(r))
 
 __attribute__((always_inline, target("sme2")))
-static inline void put_row(svbool_t p, svfloat32_t z, svfloat32_t zero, float *Z, float *Y,
-                           size_t at, int relu) __arm_streaming {
+static inline void put_row(svbool_t p, svfloat32_t z, float *Z, float *Y, size_t at,
+                           int relu) __arm_streaming {
     if (Z) svst1_f32(p, Z + at, z);
-    if (relu) z = svsel_f32(svcmple_n_f32(p, z, 0.0f), zero, z);
+    if (relu) z = svsel_f32(svcmple_n_f32(p, z, 0.0f), svdup_n_f32(0.0f), z);
     svst1_f32(p, Y + at, z);
+}
+
+/* The next `rows` rows, four at most, of the tiles of two runs: row r goes to[r] beyond
+ * where its run stores (the other activations come later). The runs are neighbours in the
+ * image, and halves of a cache line cost less when stored one right after the other. */
+__attribute__((always_inline, target("sme2")))
+static inline void put_rows(svfloat32x4_t a, svbool_t pa, size_t at_a,
+                            svfloat32x4_t b, svbool_t pb, size_t at_b, int rows,
+                            const size_t *to, float *Z, float *Y, int relu) __arm_streaming {
+    put_row(pa, svget4_f32(a, 0), Z, Y, at_a + to[0], relu);
+    put_row(pb, svget4_f32(b, 0), Z, Y, at_b + to[0], relu);
+    if (rows < 2) return;
+    put_row(pa, svget4_f32(a, 1), Z, Y, at_a + to[1], relu);
+    put_row(pb, svget4_f32(b, 1), Z, Y, at_b + to[1], relu);
+    if (rows < 3) return;
+    put_row(pa, svget4_f32(a, 2), Z, Y, at_a + to[2], relu);
+    put_row(pb, svget4_f32(b, 2), Z, Y, at_b + to[2], relu);
+    if (rows < 4) return;
+    put_row(pa, svget4_f32(a, 3), Z, Y, at_a + to[3], relu);
+    put_row(pb, svget4_f32(b, 3), Z, Y, at_b + to[3], relu);
 }
 
 /* `filters` <= 32 output channels against every run. Kp holds tap k of the filters at
@@ -390,12 +395,11 @@ static void conv_runs(const float *Kp, const float *bias, const int *off, int ta
                 svmopa_za32_f32_m(2, i1, j0, svget2_f32(w, 1), x0);
                 svmopa_za32_f32_m(3, i1, j1, svget2_f32(w, 1), x1);
             }
-            PUT_TILE(0, 16, p.len, p.at, to);
-            PUT_TILE(2, low, p.len, p.at, to + 16);
-            if (two) {
-                PUT_TILE(1, 16, q.len, q.at, to);
-                PUT_TILE(3, low, q.len, q.at, to + 16);
-            }
+            for (int r = 0; r < 16; r += 4)
+                put_rows(ROWS(0, r), j0, p.at, ROWS(1, r), j1, q.at, 4, to + r, Z, Y, relu);
+            for (int r = 0; r < low; r += 4)
+                put_rows(ROWS(2, r), j0, p.at, ROWS(3, r), j1, q.at, low - r, to + 16 + r,
+                         Z, Y, relu);
         }
         return;
     }
@@ -428,10 +432,10 @@ static void conv_runs(const float *Kp, const float *bias, const int *off, int ta
             svmopa_za32_f32_m(2, i0, j2, w, svld1_f32(j2, p2.x + off[k]));
             svmopa_za32_f32_m(3, i0, j3, w, svld1_f32(j3, p3.x + off[k]));
         }
-        PUT_TILE(0, filters, p0.len, p0.at, to);
-        if (have > 1) PUT_TILE(1, filters, p1.len, p1.at, to);
-        if (have > 2) PUT_TILE(2, filters, p2.len, p2.at, to);
-        if (have > 3) PUT_TILE(3, filters, p3.len, p3.at, to);
+        for (int r = 0; r < filters; r += 4) {
+            put_rows(ROWS(0, r), j0, p0.at, ROWS(1, r), j1, p1.at, filters - r, to + r, Z, Y, relu);
+            put_rows(ROWS(2, r), j2, p2.at, ROWS(3, r), j3, p3.at, filters - r, to + r, Z, Y, relu);
+        }
     }
 }
 
