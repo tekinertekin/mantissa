@@ -64,7 +64,7 @@ class build_mantissa(build_ext):
         # -O3 + fast FP contraction so tk_dot folds multiply-add into FMA and
         # vectorizes; -fvisibility=hidden + -DTK_BUILD_DLL export only the C ABI.
         cflags = [
-            "-O3", "-funroll-loops", "-ffp-contract=fast",
+            "-O3", "-funroll-loops", "-ffp-contract=fast", "-fno-math-errno",
             "-Wall", "-Wextra", "-std=c11",
             "-Iinclude", f"-DTK_DTYPE={DTYPE}", "-DTK_BUILD_DLL",
             "-fvisibility=hidden", "-pthread", "-fPIC", "-shared",

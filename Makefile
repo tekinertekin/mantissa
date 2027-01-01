@@ -13,7 +13,7 @@ CC      := cc
 DTYPE   ?= 2
 # -O3 + fast FP contraction lets tk_dot fold multiply-add into FMA and vectorize.
 # Add `march=native` locally for full SIMD width; kept off by default for portable builds.
-CFLAGS  := -O3 -funroll-loops -ffp-contract=fast -Wall -Wextra -std=c11 \
+CFLAGS  := -O3 -funroll-loops -ffp-contract=fast -fno-math-errno -Wall -Wextra -std=c11 \
            -Iinclude -DTK_DTYPE=$(DTYPE) -fvisibility=hidden -pthread
 LDFLAGS := -lm -pthread
 

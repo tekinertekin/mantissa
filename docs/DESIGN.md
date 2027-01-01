@@ -142,6 +142,11 @@ out-of-order engine keep multiple FMAs in flight. Combined with
 aliasing → free to vectorize), and `-O3 -funroll-loops`, the compiler emits
 vectorized FMA. `-march=native` unlocks the full SIMD width locally.
 
+`-fno-math-errno` lets `sqrtf` become an instruction: with errno, the default on Linux,
+the Adam loop stays scalar. Same bits without it, measured on GitHub's Linux runners: x86-64
+0.055 → 0.016 ms for 60,000 weights with gcc and 0.060 → 0.019 with clang, arm64 0.057 →
+0.035 with either. On macOS it is the default already.
+
 **Register blocking (GEMV).** `tk_linear_forward` does not call `tk_dot`
 per row; it computes **four output rows at once** (`tk__dot4`). Each `x[i]` is
 loaded and converted once and feeds four independent FMA chains, so the FP units
