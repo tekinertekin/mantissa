@@ -1,6 +1,7 @@
 #include "conv.h"
 #include "pool.h"
 #include "sme.h"
+#include "internal/linear.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -1936,11 +1937,11 @@ static void linb_bwd_rows(const float *restrict X, const float *restrict Z,
                           const float *restrict dY,
                           float *restrict dW, float *restrict db,
                           int o0, int o1, int n, int out_dim, int in_dim,
-                          tk_activation_t act) {
+                          tk_activation_t act, int add) {
     for (int o = o0; o < o1; o++) {
         float *restrict dwr = dW + (size_t)o * in_dim;
-        memset(dwr, 0, (size_t)in_dim * sizeof(float));
-        float bsum = 0.0f;
+        if (!add) memset(dwr, 0, (size_t)in_dim * sizeof(float));
+        float bsum = add && db ? db[o] : 0.0f;
         for (int s = 0; s < n; ) {
             const float *v[TK_AXPY_RUN];
             float g[TK_AXPY_RUN];
@@ -1990,6 +1991,7 @@ typedef struct {
     float *dW, *db, *dX;
     int n, out_dim, in_dim;
     tk_activation_t act;
+    int add;
 } tk_linb_bwd_ctx;
 
 enum { TK_LINB_PIECES = 2 };     /* pieces per thread, for dW and for dX */
@@ -2014,7 +2016,7 @@ static void linb_bwd_worker(void *p, int begin, int end, int worker) {
             linb_bwd_rows(c->X, c->Z, c->dY, c->dW, c->db,
                           piece_start(i, job->dw_pieces, c->out_dim),
                           piece_start(i + 1, job->dw_pieces, c->out_dim),
-                          c->n, c->out_dim, c->in_dim, c->act);
+                          c->n, c->out_dim, c->in_dim, c->act, c->add);
         } else {
             const int k = i - job->dw_pieces;
             linb_bwd_dx(c->W, c->Z, c->dY, c->dX,
@@ -2029,20 +2031,28 @@ void tk_linear_backward_batch_f32(const float *W, const float *X,
                                   const float *Z, const float *dY,
                                   float *dW, float *db, float *dX,
                                   int n, int out_dim, int in_dim, int act) {
+    tk_linear_backward_add(W, X, Z, dY, dW, db, dX, n, out_dim, in_dim, act, 0);
+}
+
+void tk_linear_backward_add(const float *W, const float *X,
+                            const float *Z, const float *dY,
+                            float *dW, float *db, float *dX,
+                            int n, int out_dim, int in_dim, int act, int add) {
     if (out_dim <= 0 || in_dim <= 0) return;
     if (n <= 0) {                                 /* empty batch: zero sums */
+        if (add) return;
         memset(dW, 0, (size_t)out_dim * in_dim * sizeof(float));
         if (db) memset(db, 0, (size_t)out_dim * sizeof(float));
         return;
     }
-    if (tk_sme_linear_backward(W, X, Z, dY, dW, db, dX, n, out_dim, in_dim, act))
+    if (tk_sme_linear_backward(W, X, Z, dY, dW, db, dX, n, out_dim, in_dim, act, add))
         return;
     /* dW and dX are one pass over the MACs each */
     const int T = tk_threads_for((size_t)n * out_dim * in_dim, TK_MT_FULL_DENSE / 2);
     if (T > 1) {
         const int pieces = TK_LINB_PIECES * T;
         tk_linb_bwd_job job = {
-            { W, X, Z, dY, dW, db, dX, n, out_dim, in_dim, (tk_activation_t)act },
+            { W, X, Z, dY, dW, db, dX, n, out_dim, in_dim, (tk_activation_t)act, add },
             pieces < out_dim ? pieces : out_dim,
             !dX ? 0 : pieces < n ? pieces : n,
         };
@@ -2051,7 +2061,7 @@ void tk_linear_backward_batch_f32(const float *W, const float *X,
         return;
     }
     linb_bwd_rows(X, Z, dY, dW, db, 0, out_dim, n, out_dim, in_dim,
-                  (tk_activation_t)act);
+                  (tk_activation_t)act, add);
     if (dX)
         linb_bwd_dx(W, Z, dY, dX, 0, n, out_dim, in_dim, (tk_activation_t)act);
 }

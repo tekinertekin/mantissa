@@ -375,13 +375,13 @@ static void slope_rows(const float *Z, const float *dY, float *dZ, float *db, in
 
 int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
                            const float *dY, float *dW, float *db, float *dX,
-                           int n, int out_dim, int in_dim, int act) {
+                           int n, int out_dim, int in_dim, int act, int add) {
     if (!backward_pays(n, out_dim, in_dim) || !have_unit()) return 0;
     const int nc = least(n, TK_SME_NC);
     float *dZt = scratch((size_t)least(out_dim, TK_SME_KC) * TK_SME_NR);
     float *slope = act != TK_ACT_IDENTITY ? scratch((size_t)nc * out_dim) : NULL;
     if (!dZt || (!slope && act != TK_ACT_IDENTITY)) { free(dZt); free(slope); return 0; }
-    if (db) memset(db, 0, (size_t)out_dim * sizeof(float));
+    if (db && !add) memset(db, 0, (size_t)out_dim * sizeof(float));
 
     for (int s = 0; s < n; s += nc) {
         const int ns = least(nc, n - s);
@@ -397,7 +397,7 @@ int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
         if (slope) dZ = slope;
 
         outer_sum(dZ, out_dim, X + (size_t)s * in_dim, in_dim, dW, in_dim,
-                  out_dim, in_dim, ns, s > 0);
+                  out_dim, in_dim, ns, add || s > 0);
         for (int i = 0; dX && i < ns; i += TK_SME_NR) {
             const int ni = least(TK_SME_NR, ns - i);
             for (int o = 0; o < out_dim; o += TK_SME_KC) {
@@ -893,14 +893,22 @@ void tk_sme_transpose(const float *S, float *D, int m, int n) {
     transpose(S, (size_t)n, D, (size_t)m, (size_t)m, (size_t)n);
 }
 
-void tk_sme_matmul(const float *X, const float *M, float *Y, int n, int k, int m,
-                   float *pack) {
+void tk_sme_matmul(const float *X, int k, const float *X2, int k2, const float *M,
+                   float *Y, int n, int m, float *pack) {
     for (int i = 0; i < n; i += TK_SME_NR) {
         const int ni = least(TK_SME_NR, n - i);
         transpose(X + (size_t)i * k, k, pack, TK_SME_NR, ni, k);
-        if (ni <= 16) outer_sum_low(pack, TK_SME_NR, M, m, Y + (size_t)i * m, m, ni, m, k);
-        else outer_sum(pack, TK_SME_NR, M, m, Y + (size_t)i * m, m, ni, m, k, 0);
+        if (k2) transpose(X2 + (size_t)i * k2, k2, pack + (size_t)k * TK_SME_NR, TK_SME_NR, ni, k2);
+        if (ni <= 16) outer_sum_low(pack, TK_SME_NR, M, m, Y + (size_t)i * m, m, ni, m, k + k2);
+        else outer_sum(pack, TK_SME_NR, M, m, Y + (size_t)i * m, m, ni, m, k + k2, 0);
     }
+}
+
+void tk_sme_gradient(const float *dZ, const float *X, float *dW, int width, float *db,
+                     int n, int m, int k, int add) {
+    if (db && !add) memset(db, 0, (size_t)m * sizeof *db);
+    if (db) slope_rows(NULL, dZ, NULL, db, n, m);
+    outer_sum(dZ, m, X, k, dW, width, m, k, n, add);
 }
 
 #else  /* no SME in this build */
@@ -923,9 +931,9 @@ int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
 
 int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
                            const float *dY, float *dW, float *db, float *dX,
-                           int n, int out_dim, int in_dim, int act) {
+                           int n, int out_dim, int in_dim, int act, int add) {
     (void)W; (void)X; (void)Z; (void)dY; (void)dW; (void)db; (void)dX;
-    (void)n; (void)out_dim; (void)in_dim; (void)act;
+    (void)n; (void)out_dim; (void)in_dim; (void)act; (void)add;
     return 0;
 }
 
@@ -952,9 +960,13 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
 int tk_sme_present(void) { return 0; }
 float *tk_sme_scratch(size_t floats) { return malloc((floats ? floats : 1) * sizeof(float)); }
 void tk_sme_transpose(const float *S, float *D, int m, int n) { (void)S; (void)D; (void)m; (void)n; }
-void tk_sme_matmul(const float *X, const float *M, float *Y, int n, int k, int m,
-                   float *pack) {
-    (void)X; (void)M; (void)Y; (void)n; (void)k; (void)m; (void)pack;
+void tk_sme_matmul(const float *X, int k, const float *X2, int k2, const float *M,
+                   float *Y, int n, int m, float *pack) {
+    (void)X; (void)k; (void)X2; (void)k2; (void)M; (void)Y; (void)n; (void)m; (void)pack;
+}
+void tk_sme_gradient(const float *dZ, const float *X, float *dW, int width, float *db,
+                     int n, int m, int k, int add) {
+    (void)dZ; (void)X; (void)dW; (void)width; (void)db; (void)n; (void)m; (void)k; (void)add;
 }
 
 #endif

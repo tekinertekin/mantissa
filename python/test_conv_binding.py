@@ -199,18 +199,25 @@ def test_rnn(tk):
     steps, n, d, u = 5, 3, 4, 6
     f = lambda *shape: rng.normal(size=shape).astype(np.float32)
     W, b, X, h, dH = f(u, d + u), f(u), f(steps, n, d), f(n, u), f(steps, n, u)
-    joined, H = np.empty((steps, n, d + u), np.float32), np.empty((steps, n, u), np.float32)
-    s.rnn_forward(W, b, X, h, joined, H, steps, n, d, u)
+    H = np.empty((steps, n, u), np.float32)
+    s.rnn_forward(W, b, X, h, H, steps, n, d, u)
     want, state = [], h
     for x in X:
         state = np.tanh(np.concatenate([x, state], axis=1) @ W.T + b)
         want.append(state)
     check(np.allclose(H, want, atol=1e-5), "rnn_forward == the recurrence in numpy")
-    dZ, dX = np.empty_like(H), np.empty_like(X)
-    s.rnn_backward(W, H, dH, dZ, dX, steps, n, d, u)
-    check(np.allclose(dX, dZ @ W[:, :d], atol=1e-5), "rnn_backward: dX == dZ W")
-    s.rnn_backward(W, H, dH, H, None, steps, n, d, u)
-    check(np.array_equal(H, dZ), "rnn_backward in place, without dX")
+    dW, db, dX = np.empty_like(W), np.empty_like(b), np.empty_like(X)
+    s.rnn_backward(W, X, h, H, dH, dW, db, dX, steps, n, d, u)
+    wantW, wantb, wantX, later = 0, 0, np.empty_like(X), 0
+    for t in reversed(range(steps)):
+        dz = (1 - H[t] ** 2) * (dH[t] + later)
+        wantW = wantW + dz.T @ np.concatenate([X[t], H[t - 1] if t else h], axis=1)
+        wantb, wantX[t], later = wantb + dz.sum(axis=0), dz @ W[:, :d], dz @ W[:, d:]
+    check(all(np.allclose(*pair, atol=1e-4) for pair in ((dW, wantW), (db, wantb), (dX, wantX))),
+          "rnn_backward == the chain rule in numpy")
+    again = np.empty_like(W)
+    s.rnn_backward(W, X, h, H, dH, again, db, None, steps, n, d, u)
+    check(np.array_equal(again, dW), "rnn_backward again, without dX")
     ids, dW = np.array([1, 0, 1], np.int32), np.empty((2, 4), np.float32)
     s.embedding_backward(ids, X[0], dW, 3, 2, 4)
     check(np.array_equal(dW, [X[0, 1], X[0, 0] + X[0, 2]]), "embedding_backward adds rows")

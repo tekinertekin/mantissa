@@ -14,7 +14,7 @@ int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
                           float *Z, float *Y, int n, int out_dim, int in_dim, int act);
 int tk_sme_linear_backward(const float *W, const float *X, const float *Z,
                            const float *dY, float *dW, float *db, float *dX,
-                           int n, int out_dim, int in_dim, int act);
+                           int n, int out_dim, int in_dim, int act, int add);
 
 /* y = W x for one sample, in bfloat16 or in bytes; no bias, no activation. */
 int tk_sme_matvec_bf16(const uint16_t *W, const uint16_t *x, float *y, int rows, int n);
@@ -31,13 +31,18 @@ int tk_sme_conv_backward(const float *X, const float *K, const float *Z,
                          int out_c, int kh, int kw, int stride, int pad, int act);
 
 /* Pieces for rnn.c, which keeps a matrix rearranged over many products. Call the last
- * two only if tk_sme_present(). */
+ * three only if tk_sme_present(). */
 enum { TK_SME_PANEL = 32 };
 int tk_sme_present(void);
 float *tk_sme_scratch(size_t floats);                /* aligned for the unit; free() it */
 void tk_sme_transpose(const float *S, float *D, int m, int n);        /* D[n x m] = S^T */
-/* Y[n x m] = X[n x k] M[k x m]; pack holds TK_SME_PANEL * k floats. */
-void tk_sme_matmul(const float *X, const float *M, float *Y, int n, int k, int m,
-                   float *pack);
+/* Y[n x m] = [X, X2] M for X[n x k], X2[n x k2] (k2 may be 0) and M[(k + k2) x m]; pack
+ * holds TK_SME_PANEL * (k + k2) floats. */
+void tk_sme_matmul(const float *X, int k, const float *X2, int k2, const float *M,
+                   float *Y, int n, int m, float *pack);
+/* dW[m x k] = dZ[n x m]^T X[n x k], the rows of dW `width` apart, and db (or NULL) the sum
+ * of dZ over n; both are added to with `add`. */
+void tk_sme_gradient(const float *dZ, const float *X, float *dW, int width, float *db,
+                     int n, int m, int k, int add);
 
 #endif

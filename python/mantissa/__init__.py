@@ -304,24 +304,25 @@ class Mantissa:
             ctypes.c_int, ctypes.c_int,           # n, step
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ]
-        self._lib.tk_rnn_forward_f32.restype = None
+        self._lib.tk_rnn_forward_f32.restype = ctypes.c_int
         self._lib.tk_rnn_forward_f32.argtypes = [
-            _f32p, _f32p, _f32p, _f32p, _f32p, _f32p,  # W, b, X, h0, in, H
+            _f32p, _f32p, _f32p, _f32p, _f32p,    # W, b, X, h0, H
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # steps, n, d, u
         ]
         self._lib.tk_rnn_backward_f32.restype = ctypes.c_int
         self._lib.tk_rnn_backward_f32.argtypes = [
-            _f32p, _f32p, _f32p, _f32p, _f32p,    # W, H, dH, dZ, dX (or NULL)
+            _f32p, _f32p, _f32p, _f32p, _f32p,    # W, X, h0, H, dH
+            _f32p, _f32p, _f32p,                  # dW, db, dX (or NULL)
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ]
-        self._lib.tk_gru_forward_f32.restype = None
+        self._lib.tk_gru_forward_f32.restype = ctypes.c_int
         self._lib.tk_gru_forward_f32.argtypes = [
-            _f32p, _f32p, _f32p, _f32p, _f32p, _f32p, _f32p,   # W, U, b, X, S, A, B
+            _f32p, _f32p, _f32p, _f32p, _f32p, _f32p, _f32p,   # W, U, b, X, S, A, M
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # steps, n, d, u
         ]
         self._lib.tk_gru_backward_f32.restype = ctypes.c_int
         self._lib.tk_gru_backward_f32.argtypes = [
-            _f32p, _f32p, _f32p, _f32p, _f32p,                 # U, S, dH, A, B
+            _f32p, _f32p, _f32p, _f32p, _f32p, _f32p,          # U, S, dH, A, M, dU
             ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ]
         self._lib.tk_embedding_backward_f32.restype = ctypes.c_int
@@ -955,44 +956,44 @@ class Session:
         return float(self._lib.tk_bce_logits(
             self._fp(Z, n, "Z"), self._fp(T, n, "T"), self._fp(dZ, n, "dZ"), n))
 
-    def rnn_forward(self, W, b, X, h0, joined, H, steps, n, d, u):
-        """h[t] = tanh([x[t], h[t-1]] W^T + b) for all steps, see rnn.h.
-        ``joined`` receives [x[t], h[t-1]] for the backward pass."""
-        self._lib.tk_rnn_forward_f32(
-            self._fp(W, u * (d + u), "W"), self._fp(b, u, "b"),
-            self._fp(X, steps * n * d, "X"), self._fp(h0, n * u, "h0"),
-            self._fp(joined, steps * n * (d + u), "joined"),
-            self._fp(H, steps * n * u, "H"), steps, n, d, u)
+    def rnn_forward(self, W, b, X, h0, H, steps, n, d, u):
+        """h[t] = tanh([x[t], h[t-1]] W^T + b) for all steps, see rnn.h."""
+        if not self._lib.tk_rnn_forward_f32(
+                self._fp(W, u * (d + u), "W"), self._fp(b, u, "b"),
+                self._fp(X, steps * n * d, "X"), self._fp(h0, n * u, "h0"),
+                self._fp(H, steps * n * u, "H"), steps, n, d, u):
+            raise MemoryError("rnn_forward")
         return H
 
-    def rnn_backward(self, W, H, dH, dZ, dX, steps, n, d, u):
-        """Backpropagation through time: dZ from dH, and dX unless it is None.
-        dZ may be H."""
+    def rnn_backward(self, W, X, h0, H, dH, dW, db, dX, steps, n, d, u):
+        """Backpropagation through time: dW, db, and dX unless it is None."""
         if not self._lib.tk_rnn_backward_f32(
-                self._fp(W, u * (d + u), "W"), self._fp(H, steps * n * u, "H"),
-                self._fp(dH, steps * n * u, "dH"), self._fp(dZ, steps * n * u, "dZ"),
+                self._fp(W, u * (d + u), "W"), self._fp(X, steps * n * d, "X"),
+                self._fp(h0, n * u, "h0"), self._fp(H, steps * n * u, "H"),
+                self._fp(dH, steps * n * u, "dH"), self._fp(dW, u * (d + u), "dW"),
+                self._fp(db, u, "db"),
                 None if dX is None else self._fp(dX, steps * n * d, "dX"),
                 steps, n, d, u):
             raise MemoryError("rnn_backward")
-        return dZ
 
-    def gru_forward(self, W, U, b, X, S, A, B, steps, n, d, u):
+    def gru_forward(self, W, U, b, X, S, A, M, steps, n, d, u):
         """A gated recurrent unit over all steps, see rnn.h. S[0] is the state to
-        start from, S[1:] receives the others; A and B are for gru_backward."""
-        self._lib.tk_gru_forward_f32(
-            self._fp(W, 3 * u * d, "W"), self._fp(U, 3 * u * u, "U"),
-            self._fp(b, 3 * u, "b"), self._fp(X, steps * n * d, "X"),
-            self._fp(S, (steps + 1) * n * u, "S"), self._fp(A, 3 * steps * n * u, "A"),
-            self._fp(B, 3 * steps * n * u, "B"), steps, n, d, u)
+        start from, S[1:] receives the others; A and M are for gru_backward."""
+        if not self._lib.tk_gru_forward_f32(
+                self._fp(W, 3 * u * d, "W"), self._fp(U, 3 * u * u, "U"),
+                self._fp(b, 3 * u, "b"), self._fp(X, steps * n * d, "X"),
+                self._fp(S, (steps + 1) * n * u, "S"), self._fp(A, 3 * steps * n * u, "A"),
+                self._fp(M, steps * n * u, "M"), steps, n, d, u):
+            raise MemoryError("gru_forward")
         return S
 
-    def gru_backward(self, U, S, dH, A, B, steps, n, u):
-        """Backpropagation through time. A and B become the gradients of X W^T + b
-        and of S[:-1] U^T."""
+    def gru_backward(self, U, S, dH, A, M, dU, steps, n, u):
+        """Backpropagation through time: dU, and in A the gradient of X W^T + b."""
         if not self._lib.tk_gru_backward_f32(
                 self._fp(U, 3 * u * u, "U"), self._fp(S, (steps + 1) * n * u, "S"),
                 self._fp(dH, steps * n * u, "dH"), self._fp(A, 3 * steps * n * u, "A"),
-                self._fp(B, 3 * steps * n * u, "B"), steps, n, u):
+                self._fp(M, steps * n * u, "M"), self._fp(dU, 3 * u * u, "dU"),
+                steps, n, u):
             raise MemoryError("gru_backward")
 
     def embedding_backward(self, ids, dY, dW, n, rows, dim):

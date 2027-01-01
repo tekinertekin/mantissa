@@ -439,6 +439,25 @@ core computes them. The samples of a batch never meet, though. So up to four wor
 tanh: 0.73 of the time for a GRU, 0.81 for an RNN, bit for bit the same. Slices of 8
 samples were worse, since they leave half a tile empty.
 
+The backward pass wants the gradient of the weights, a sum over samples and steps, and
+the first version kept everything that sum needs for the whole sequence: the inputs
+joined to the states, and for the GRU the gradients of six products. Now the sum is taken
+every 512 rows (GRU: 256) and the operands live that long. The unit reads inputs and
+states from where they are and joins nothing. Against keeping it all, M4, peak RSS and
+training time:
+
+| | peak RSS, MiB | time |
+|---|---|:-:|
+| RNN, 256 units, batch 32, 64 steps | 46.9 → 44.4 | 1.00 |
+| RNN, 2 × 128 units | 46.7 → 42.8 | 1.02 |
+| RNN, 512 units, batch 64 | 85.1 → 76.2 | 0.95 |
+| GRU, 256 units, batch 32, 64 steps | 60.4 → 57.7 | 0.96 |
+| GRU, 2 × 256 units, 128 steps | 114.6 → 98.8 | 0.93 |
+| GRU, 512 units, batch 64 | 135.2 → 119.2 | 1.00 |
+
+Losses over six seeds agree to four digits. With 256 rows the RNN took 4% longer, because
+its workers met twice as often.
+
 The gated recurrent unit has six products per step, three with the input and three with
 the state. The three with the input are known for the whole sequence beforehand and run
 as one batch over all steps; the three with the state are one product with the weights
