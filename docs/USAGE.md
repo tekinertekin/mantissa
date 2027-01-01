@@ -349,6 +349,6 @@ Runnable cross-check: [`python/test_conv_binding.py`](../python/test_conv_bindin
 | A recurrent layer over a whole sequence, fwd/bwd | `tk_rnn_forward_f32` / `tk_rnn_backward_f32` |
 | Gradient of an embedding table | `tk_embedding_backward_f32` |
 | SGD with momentum / Adam, float32 | `tk_momentum_update_f32` / `tk_adam_update_f32` |
-| Adam with its averages in bfloat16 | `tk_adam_update_bf16` |
+| Adam with its averages in bfloat16, for large layers | `tk_adam_update_bf16` |
 | Conv/pool output spatial size | `tk_conv2d_out_dim` |
 | Know the active dtype from Python | `Mantissa().dtype` |

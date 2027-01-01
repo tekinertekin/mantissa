@@ -56,9 +56,9 @@ jobs:
           done
           make EXTRA=-Werror BUILD=build/werror testbp testconv testedge testrnn testint8
       # AUTHORITATIVE x86 SIMD numbers. macOS-arm64 devs can only build the AVX2
-      # /F16C kernels under Rosetta, which reports no AVX2/FMA/F16C (SSE4.2 max)
-      # and so runs the scalar fallback -- these kernels genuinely execute only
-      # on this real-x86 runner. Informational (|| true): perf must never fail
+      # /F16C kernels under Rosetta, which hides AVX2/FMA/F16C unless run with
+      # ROSETTA_ADVERTISE_AVX=1 and then emulates them -- their real speed shows
+      # only on this x86 runner. Informational (|| true): perf must never fail
       # CI, and shared runners are DVFS-noisy, so five interleaved repeats are
       # logged per dtype to read a median from, not a single run.
       - name: GEMV/GEMM bench (x86, informational)

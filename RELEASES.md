@@ -6,6 +6,28 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 
 ---
 
+## v0.3.0 — 2027-01-01  (tag `v0.3.0`)
+
+**The interface of the recurrences changes.** mantissa-rnn and mantissa-gru need 0.2.0 with it.
+
+- `tk_rnn_forward_f32`, `tk_rnn_backward_f32`, `tk_gru_forward_f32` and
+  `tk_gru_backward_f32` sum the weight gradients themselves and keep less: peak RSS of
+  training 5 to 14% lower, at 0.93 to 1.02 of the time.
+
+**New**
+
+- `Session.record()` in Python: writes down the C calls of a training step and repeats them
+  without the Python in between. Small dense networks train in 0.64 to 0.79 of the time,
+  LeNet-5 in 0.88, with the same bits.
+- `tk_adam_update_bf16`: Adam with half the memory for its averages. Small AlexNet 212 → 185
+  MiB, VGG-11 206 → 185, at the same speed and final accuracy.
+- `tk_maxpool2d_grad_f32`: a pooling gradient that needs no argmax. Same bits, VGG-11 171 →
+  164 MiB.
+
+**Linux**
+
+- Adam is 3.3 times as fast on x86-64 and 1.6 times on arm64 (`-fno-math-errno`).
+
 ## v0.2.14 — 2027-01-01  (tag `v0.2.14`)
 
 **Faster training on the matrix unit (M4), at the same accuracy and memory**

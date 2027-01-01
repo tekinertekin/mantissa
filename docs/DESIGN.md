@@ -662,6 +662,26 @@ Inlined into the scalar loops of the dense backward pass, the new arithmetic mad
 *relu* layers 25-35% slower, by taking registers. The curved slopes are therefore a
 separate function there.
 
+### The optimizer's memory: Adam's averages in bfloat16
+
+Adam keeps two averages per weight. In bfloat16 they take as much memory as the weights and
+not twice as much. The average of squares falls by a thousandth per step, which is less than
+half a bf16 digit, so rounded to nearest it would stay where it is. It is rounded
+stochastically instead (Gupta et al., 2015). M4, training:
+
+| | peak RSS, MiB | time |
+|---|---|:-:|
+| small AlexNet, batch 32 | 212 → 185 | 0.98 |
+| VGG-11 on 32×32, batch 64 | 206 → 185 | 0.99 |
+| GRU, 512 units | 120 → 114 | 0.99 |
+| flat MNIST MLP | 41.9 → 41.7 | 1.04 |
+
+Final quality against float32 averages, difference ± standard error: covertype +0.03 ± 0.12
+points (24 seeds, 30 epochs), flat MNIST +0.02 ± 0.07 (24, 30), LeNet-5 −0.05 ± 0.07 (18, 25),
+Mini-VGG on CIFAR-10 +0.28 ± 0.55 (18, 6), RNN and GRU 0.000 ± 0.002 nats. After 5 epochs
+LeNet-5 was 0.28 ± 0.11 behind and flat MNIST 0.16 ± 0.06 ahead. Small layers save nothing and
+lose the 4%, so mantissa-nn uses it from 131,072 weights on.
+
 ### Reading the vectorizer report
 
 `make vecreport` compiles every kernel at every storage dtype with
@@ -761,6 +781,18 @@ concrete version of the warning that two measurements taken at different
 moments compare two different machines.
 
 ### Optimizations measured and rejected
+
+- **Rounding fp4 weights for the inputs they will get** (GPTQ; Frantar et al., 2023,
+  arXiv:2210.17323) — five seeds, loss of accuracy against float32, rows scaled: covertype
+  1.3 → 0.8 points, higgsml 0.2 → none, flat MNIST 0.22 → 0.18, the last two within the
+  noise. Preparing a layer of 4096 inputs took 914 MiB more and 1.4 s instead of 22 ms.
+- **The best scale for each narrow row**, tried one by one, instead of the one from its
+  largest weight — 0.5% less error at most, 7 to 15 times the time.
+- **Stochastic rounding as the default for training tekin8** — a demo network gets from 56%
+  to 86%, but a step takes 19% longer, and bfloat16 and fp16 gain nothing. It stays a switch.
+- **A rational tanh** in place of the exponential one — RNN training 0.96 of the time, error
+  2.2 → 4.7 ulp.
+- **tanh on the matrix unit, and predicting on one thread** — slower.
 
 - **Pooling other windows a tap at a time** (loop over the window outside, over
   the output row inside, so that the row vectorizes the way 2x2/2 does) — 4-7x
