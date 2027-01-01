@@ -122,6 +122,11 @@ TK_API void tk_momentum_update_f32(float *W, const float *dW, float *v, int n,
 TK_API void tk_adam_update_f32(float *W, const float *dW, float *mean, float *square, int n,
                                int step, double lr, double beta1, double beta2, double eps);
 
+/* The same with the averages in bfloat16, half the memory. */
+TK_API void tk_adam_update_bf16(float *W, const float *dW, uint16_t *mean, uint16_t *square,
+                                int n, int step, double lr, double beta1, double beta2,
+                                double eps);
+
 /* Nearest-neighbor 2-D upsample by integer factor k (NCHW):
  *   X : n x c x h x w   ->   Y : n x c x (h*k) x (w*k)
  * Backward is the exact adjoint: dX = k x k block-sum of dY.

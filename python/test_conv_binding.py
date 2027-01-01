@@ -192,6 +192,10 @@ def test_dense_softmax_sgd(tk):
                   f"{name}.adam_update: step 0 is refused, the weights are untouched")
         else:
             check(False, f"{name}.adam_update: step 0 is refused")
+        C, mean, square = W0.copy(), *(np.zeros(W0.shape, np.uint16) for _ in range(2))
+        api.adam_update_bf16(C, dW, mean, square, C.size, 1, 0.01)
+        check(np.allclose(C, B, atol=1e-7),
+              f"{name}.adam_update_bf16: the first step is the same")
 
 
 def test_rnn(tk):

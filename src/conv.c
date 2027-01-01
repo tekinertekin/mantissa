@@ -1,4 +1,5 @@
 #include "conv.h"
+#include "dtypes.h"
 #include "pool.h"
 #include "sme.h"
 #include "internal/linear.h"
@@ -2234,9 +2235,11 @@ void tk_momentum_update_f32(float *W, const float *dW, float *v, int n,
     else       momentum_worker(&c, 0, n, 0);
 }
 
+/* The running averages are float, or bfloat16 in half the memory. */
 typedef struct {
-    float *W; const float *dW; float *mean, *square;
+    float *W; const float *dW; void *mean, *square;
     float rate, unbias, beta1, beta2, rest1, rest2, eps;
+    uint32_t noise;
 } tk_adam_ctx;
 
 static void adam_worker(void *p, int b, int e, int worker) {
@@ -2251,17 +2254,53 @@ static void adam_worker(void *p, int b, int e, int worker) {
     }
 }
 
-void tk_adam_update_f32(float *W, const float *dW, float *mean, float *square, int n,
-                        int step, double lr, double beta1, double beta2, double eps) {
+/* Stochastic rounding (Gupta et al., 2015): up as often as the lost bits say. The
+ * average of squares falls by a thousandth per step, less than a bf16 digit, and
+ * rounded to nearest it would stay where it is. The noise is a Weyl sequence. */
+#define TK_WEYL 0x9E3779B1u
+static inline tk_bf16_t bf16_round(float x, uint32_t noise) {
+    return (tk_bf16_t)((tk__f2u(x) + (noise >> 16)) >> 16);
+}
+
+static void adam_bf16_worker(void *p, int b, int e, int worker) {
+    (void)worker;
+    const tk_adam_ctx c = *(const tk_adam_ctx *)p;
+    float *restrict W = c.W;
+    tk_bf16_t *restrict mean = c.mean, *restrict square = c.square;
+    const float *restrict g = c.dW;
+    uint32_t noise = c.noise + (uint32_t)b * TK_WEYL;
+    for (int i = b; i < e; i++, noise += TK_WEYL) {
+        const float m = c.beta1 * tk_bf16_to_float(mean[i]) + c.rest1 * g[i];
+        const float s = c.beta2 * tk_bf16_to_float(square[i]) + c.rest2 * g[i] * g[i];
+        mean[i]   = bf16_round(m, noise);
+        square[i] = bf16_round(s, noise);
+        W[i] -= c.rate * m / (sqrtf(s) * c.unbias + c.eps);
+    }
+}
+
+static void adam_update(float *W, const float *dW, void *mean, void *square, int n, int step,
+                        double lr, double beta1, double beta2, double eps,
+                        void (*worker)(void *, int, int, int)) {
     /* The corrections for starting at zero go into the rate and the root. */
     tk_adam_ctx c = { W, dW, mean, square,
                       (float)(lr / (1.0 - pow(beta1, step))),
                       (float)(1.0 / sqrt(1.0 - pow(beta2, step))),
                       (float)beta1, (float)beta2,
-                      (float)(1.0 - beta1), (float)(1.0 - beta2), (float)eps };
+                      (float)(1.0 - beta1), (float)(1.0 - beta2), (float)eps,
+                      (uint32_t)step * 0xB5297A4Du };        /* other noise every step */
     const int T = tk_threads_for((size_t)(n > 0 ? n : 0) * 8, TK_MT_FULL_GEMV);
-    if (T > 1) tk_parallel_for_n(n, 16, T, adam_worker, &c);
-    else       adam_worker(&c, 0, n, 0);
+    if (T > 1) tk_parallel_for_n(n, 16, T, worker, &c);
+    else       worker(&c, 0, n, 0);
+}
+
+void tk_adam_update_f32(float *W, const float *dW, float *mean, float *square, int n,
+                        int step, double lr, double beta1, double beta2, double eps) {
+    adam_update(W, dW, mean, square, n, step, lr, beta1, beta2, eps, adam_worker);
+}
+
+void tk_adam_update_bf16(float *W, const float *dW, uint16_t *mean, uint16_t *square, int n,
+                         int step, double lr, double beta1, double beta2, double eps) {
+    adam_update(W, dW, mean, square, n, step, lr, beta1, beta2, eps, adam_bf16_worker);
 }
 
 /* --- nearest-neighbor upsample ------------------------------------------- */

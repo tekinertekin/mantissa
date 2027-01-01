@@ -30,6 +30,7 @@ IDENTITY, STEP, SIGN, RELU, SIGMOID, TANH, GELU = range(7)
 
 _f32p = ctypes.POINTER(ctypes.c_float)
 _i32p = ctypes.POINTER(ctypes.c_int32)
+_u16p = ctypes.POINTER(ctypes.c_uint16)
 
 
 def _as_c_float(seq, n: int, name: str = "buffer"):
@@ -303,6 +304,12 @@ class Mantissa:
         self._lib.tk_momentum_update_f32.argtypes = [
             _f32p, _f32p, _f32p, ctypes.c_int,    # W, dW, v, n
             ctypes.c_float, ctypes.c_float,       # lr, momentum
+        ]
+        self._lib.tk_adam_update_bf16.restype = None
+        self._lib.tk_adam_update_bf16.argtypes = [
+            _f32p, _f32p, _u16p, _u16p,           # W, dW, mean, square
+            ctypes.c_int, ctypes.c_int,           # n, step
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ]
         self._lib.tk_adam_update_f32.restype = None
         self._lib.tk_adam_update_f32.argtypes = [
@@ -741,6 +748,12 @@ class Mantissa:
             _bind_c_float(mean, n, "mean"), _bind_c_float(square, n, "square"),
             n, step, lr, beta1, beta2, eps)
 
+    def adam_update_bf16(self, W, dW, mean, square, n: int, step: int, lr: float,
+                         beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8):
+        """adam_update with the averages in bfloat16: mean and square are uint16
+        arrays, half the memory."""
+        self.session().adam_update_bf16(W, dW, mean, square, n, step, lr, beta1, beta2, eps)
+
     def sgd_update_list(self, Ws, dWs, lr: float):
         """SGD over a LIST of parameter tensors in ONE crossing:
         Ws[i] -= lr * dWs[i], elementwise, C-contiguous float32 numpy arrays
@@ -941,18 +954,21 @@ class Session:
         return self._memo_put(self._fmemo, arr,
                               ctypes.cast(arr.ctypes.data, _f32p))
 
-    def _ip(self, arr, n: int, name: str):
+    def _ip(self, arr, n: int, name: str, dtype="int32", pointer=_i32p):
         p = self._memo_get(self._imemo, arr, n, name)
         if p is not None:
             return p
         if not (_np is not None and isinstance(arr, _np.ndarray)
-                and arr.dtype == _np.int32 and arr.flags["C_CONTIGUOUS"]):
-            raise TypeError(f"{name}: Session needs a C-contiguous int32 "
+                and arr.dtype == dtype and arr.flags["C_CONTIGUOUS"]):
+            raise TypeError(f"{name}: Session needs a C-contiguous {dtype} "
                             f"numpy array")
         if arr.size != n:
-            raise ValueError(f"{name}: expected {n} int32 values, got {arr.size}")
+            raise ValueError(f"{name}: expected {n} {dtype} values, got {arr.size}")
         return self._memo_put(self._imemo, arr,
-                              ctypes.cast(arr.ctypes.data, _i32p))
+                              ctypes.cast(arr.ctypes.data, pointer))
+
+    def _up(self, arr, n: int, name: str):
+        return self._ip(arr, n, name, "uint16", _u16p)
 
     def conv2d_out_dim(self, in_dim: int, k: int, stride: int, pad: int) -> int:
         return self._tk.conv2d_out_dim(in_dim, k, stride, pad)
@@ -1115,6 +1131,14 @@ class Session:
         self._lib.tk_adam_update_f32(
             self._fp(W, n, "W"), self._fp(dW, n, "dW"), self._fp(mean, n, "mean"),
             self._fp(square, n, "square"), n, step, lr, beta1, beta2, eps)
+
+    def adam_update_bf16(self, W, dW, mean, square, n, step, lr,
+                         beta1=0.9, beta2=0.999, eps=1e-8):
+        if step < 1:
+            raise ValueError(f"step: expected 1 or more, got {step}")
+        self._lib.tk_adam_update_bf16(
+            self._fp(W, n, "W"), self._fp(dW, n, "dW"), self._up(mean, n, "mean"),
+            self._up(square, n, "square"), n, step, lr, beta1, beta2, eps)
 
     def sgd_update(self, W, dW, n, lr):
         self._lib.tk_sgd_update_f32(self._fp(W, n, "W"),

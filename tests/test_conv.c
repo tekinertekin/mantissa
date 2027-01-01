@@ -846,6 +846,32 @@ static void test_momentum_and_adam(void) {
     check_ok(worst_a < 1e-6, "adam follows the paper (max error %.1e)", worst_a);
 }
 
+/* The bfloat16 averages: nearly the same path, also when the gradients shrink and the
+ * averages have to fall. */
+static void test_adam_bf16(void) {
+    enum { N = (1 << 17) + 5, STEPS = 1500 };
+    float *W = calloc(N, sizeof *W), *F = calloc(N, sizeof *F), *g = malloc(N * sizeof *g);
+    float *m = calloc(N, sizeof *m), *s = calloc(N, sizeof *s);
+    tk_bf16_t *hm = calloc(N, sizeof *hm), *hs = calloc(N, sizeof *hs);
+    if (!W || !F || !g || !m || !s || !hm || !hs) abort();
+    double apart = 0.0, moved = 0.0, ratio = 0.0;
+    for (int step = 1; step <= STEPS; step++) {
+        for (int i = 0; i < N; i++)
+            g[i] = (step < 20 ? 1.0f : 0.05f) * (float)((i * 7 + step * 5) % 11 - 3);
+        tk_adam_update_f32(F, g, m, s, N, step, 0.001, 0.9, 0.999, 1e-8);
+        tk_adam_update_bf16(W, g, hm, hs, N, step, 0.001, 0.9, 0.999, 1e-8);
+    }
+    for (int i = 0; i < N; i++) {
+        apart += pow((double)W[i] - F[i], 2);
+        moved += pow(F[i], 2);
+        ratio += tk_bf16_to_float(hs[i]) / s[i] / N;
+    }
+    apart = sqrt(apart / moved);
+    check_ok(apart < 0.02 && fabs(ratio - 1.0) < 0.02,
+             "adam with bf16 averages: W %.1e off, the squares %.4f of float", apart, ratio);
+    free(W); free(F); free(g); free(m); free(s); free(hm); free(hs);
+}
+
 /* 128 input channels give 1152 taps, enough for dK to be split by taps on up to
  * twelve threads. The per-sample reference is a plain triple loop. */
 static void test_conv_wide_dk(void) {
@@ -958,6 +984,7 @@ int main(void) {
     test_maxpool_reference();
     test_sgd_threaded();
     test_momentum_and_adam();
+    test_adam_bf16();
     test_conv_wide_dk();
     test_conv_pad_width_sweep(2, 2, 3);
     test_conv_pad_width_sweep(40, 3, 3);          /* threaded: groups of samples */
