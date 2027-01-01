@@ -489,6 +489,34 @@ def test_prepared_is_a_snapshot(tk):
               f"{make.__name__}: changing bias later does not reach the layer")
 
 
+def test_prepared_from_threads(tk):
+    """One layer, several calling threads: ctypes lets go of the interpreter lock
+    during a call, so nothing of one call may sit in the layer."""
+    import threading
+    rng = np.random.default_rng(12)
+    od, idim, callers = 64, 2048, 4
+    W, b = (rng.standard_normal(n).astype(np.float32) for n in (od * idim, od))
+    xs = [rng.standard_normal(idim).astype(np.float32) for _ in range(callers)]
+    for make in (tk.prepare, tk.prepare_blocked, tk.prepare_rows, tk.prepare_int8):
+        layer = make(W, od, idim, bias=b)
+        alone = [np.array(layer.forward(x, IDENTITY), dtype=np.float32) for x in xs]
+        wrong = [0] * callers
+
+        def call(i):
+            out = np.empty(od, dtype=np.float32)
+            for _ in range(200):
+                layer.forward(xs[i], IDENTITY, out=out)
+                wrong[i] += not np.array_equal(out, alone[i])
+
+        threads = [threading.Thread(target=call, args=(i,)) for i in range(callers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check(sum(wrong) == 0, f"{make.__name__}: {callers} threads on one layer get "
+                               f"their own results ({sum(wrong)} of {callers * 200} wrong)")
+
+
 def test_cnn_edges(tk):
     rng = np.random.default_rng(11)
 
@@ -574,6 +602,7 @@ def main():
     test_prepared(tk)
     test_bce_logits(tk)
     test_prepared_is_a_snapshot(tk)
+    test_prepared_from_threads(tk)
     test_cnn_edges(tk)
     print("FAILED" if failures else "ALL PASSED")
     return 1 if failures else 0

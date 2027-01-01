@@ -12,6 +12,7 @@ import ctypes
 import math
 import os
 import sys
+import threading
 import weakref as _weakref
 from array import array
 from pathlib import Path
@@ -1148,7 +1149,8 @@ class Prepared:
         ssz = lib.tk_scalar_size()
         self._W = self._narrow(W, out_dim * in_dim, ssz, "W")
         self._bias = self._narrow(bias, out_dim, ssz, "bias") if bias is not None else None
-        self._xbuf = (ctypes.c_char * (ssz * in_dim))()   # reused per-call narrowed input
+        self._xbytes = ssz * in_dim
+        self._scratch = threading.local()      # the narrowed input, one per calling thread
 
     def _narrow(self, src, n: int, ssz: int, name: str):
         srcc, _ = _as_c_float(src, n, name)
@@ -1158,20 +1160,23 @@ class Prepared:
 
     def forward(self, x, act: int, out=None):
         """y = act(W @ x + bias) using the resident narrow weights. x is narrowed
-        into a reused scratch buffer (cheap: in_dim elements). Pass `out=` (a
-        float32 numpy array or array('f') of out_dim) to avoid the per-call
-        output allocation; otherwise a fresh list is returned."""
+        into a buffer kept per calling thread, so that threads can share the layer.
+        Pass `out=` (a float32 numpy array or array('f') of out_dim) to avoid the
+        per-call output allocation; otherwise a fresh list is returned."""
         xc, _ = _as_c_float(x, self.in_dim, "x")
-        self._lib.tk_quantize(xc, self._xbuf, self.in_dim)
+        xbuf = getattr(self._scratch, "x", None)
+        if xbuf is None:
+            xbuf = self._scratch.x = (ctypes.c_char * self._xbytes)()
+        self._lib.tk_quantize(xc, xbuf, self.in_dim)
         if out is not None:
             yc, y_wb = _as_c_float(out, self.out_dim, "out")
-            self._lib.tk_linear_forward(self._W, self._xbuf, self._bias, yc,
+            self._lib.tk_linear_forward(self._W, xbuf, self._bias, yc,
                                         self.out_dim, self.in_dim, act)
             if y_wb:
                 y_wb()
             return out
         yc = (ctypes.c_float * self.out_dim)()
-        self._lib.tk_linear_forward(self._W, self._xbuf, self._bias, yc,
+        self._lib.tk_linear_forward(self._W, xbuf, self._bias, yc,
                                     self.out_dim, self.in_dim, act)
         return list(yc)
 
@@ -1274,28 +1279,25 @@ class PreparedBlocked:
         if bias is not None:
             bp, _ = _as_c_float(bias, out_dim, "bias")
             self._bias = (ctypes.c_float * out_dim)(*bp[:out_dim])   # a snapshot, like W
-        self._xbuf = (ctypes.c_char * self._rowb)()
-        self._xs = (ctypes.c_uint8 * self._nb)()
+        self._scratch = threading.local()      # the quantized input, one per calling thread
 
     def forward(self, x, act: int, out=None):
         """y = act(W @ x + bias) with both operands block-scaled. x is quantized
-        into reused scratch per call, the same as Prepared.forward."""
+        into buffers kept per calling thread, the same as Prepared.forward."""
         xc, _ = _as_c_float(x, self.in_dim, "x")
-        self._lib.tk_quantize_blocked(xc, ctypes.cast(self._xbuf, ctypes.c_void_p),
-                                      ctypes.cast(self._xs, self._u8), self.in_dim)
-        if out is not None:
-            yc, y_wb = _as_c_float(out, self.out_dim, "out")
-            self._call(yc, act)
-            if y_wb:
-                y_wb()
-            return out
-        yc = (ctypes.c_float * self.out_dim)()
-        self._call(yc, act)
-        return list(yc)
-
-    def _call(self, yc, act: int):
-        self._lib.tk_linear_forward_blocked(
-            ctypes.cast(self._W, ctypes.c_void_p), ctypes.cast(self._Ws, self._u8),
-            ctypes.cast(self._xbuf, ctypes.c_void_p), ctypes.cast(self._xs, self._u8),
-            self._bias, yc, self.out_dim, self.in_dim, act)
+        held = getattr(self._scratch, "x", None)
+        if held is None:
+            held = self._scratch.x = ((ctypes.c_char * self._rowb)(),
+                                      (ctypes.c_uint8 * self._nb)())
+        xq, xs = held
+        self._lib.tk_quantize_blocked(xc, xq, xs, self.in_dim)
+        yc, y_wb = ((ctypes.c_float * self.out_dim)(), None) if out is None \
+            else _as_c_float(out, self.out_dim, "out")
+        self._lib.tk_linear_forward_blocked(self._W, self._Ws, xq, xs, self._bias, yc,
+                                            self.out_dim, self.in_dim, act)
+        if out is None:
+            return list(yc)
+        if y_wb:
+            y_wb()
+        return out
 
