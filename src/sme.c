@@ -416,15 +416,25 @@ static void conv_runs(const float *Kp, const float *bias, const int *off, int ta
     }
 }
 
-/* What a convolution keeps between samples. */
+/* What a convolution keeps between samples. The filters and the offsets are only
+ * read, so the workers of one call share them; the image and the runs are a worker's
+ * own. */
 typedef struct {
     float *Kp, *image;           /* filters in panels of 32; padded image or NULL */
     int *off;
     run_of *runs;
 } conv_plan;
 
-static void plan_free(conv_plan *p) {
-    free(p->Kp); free(p->image); free(p->off); free(p->runs);
+static void plan_free_own(conv_plan *p) { free(p->image); free(p->runs); }
+static void plan_free(conv_plan *p) { free(p->Kp); free(p->off); plan_free_own(p); }
+
+static int plan_own(conv_plan *p, const conv_shape *g) {
+    p->runs = malloc((size_t)out_h(g) * ((out_w(g) + TK_SME_RUN - 1) / TK_SME_RUN)
+                     * sizeof *p->runs);
+    p->image = g->pad ? scratch(padded_size(g)) : NULL;
+    if (!p->runs || (g->pad && !p->image)) return 0;
+    if (g->pad) memset(p->image, 0, padded_size(g) * sizeof(float));
+    return 1;
 }
 
 /* `turned`: K is laid out for the convolution whose dX this one computes. */
@@ -432,16 +442,13 @@ static int plan_make(conv_plan *p, const float *K, const conv_shape *g, int turn
     const int ph = g->in_h + 2 * g->pad, pw = padded_w(g);
     const int area = g->kh * g->kw, taps = g->in_c * area;
     const size_t panels = (g->out_c + TK_SME_NR - 1) / TK_SME_NR;
+    const int own = plan_own(p, g);
     p->Kp = scratch(panels * taps * TK_SME_NR);
     p->off = malloc((size_t)taps * sizeof *p->off);
-    p->runs = malloc((size_t)out_h(g) * ((out_w(g) + TK_SME_RUN - 1) / TK_SME_RUN)
-                     * sizeof *p->runs);
-    p->image = g->pad ? scratch(padded_size(g)) : NULL;
-    if (!p->Kp || !p->off || !p->runs || (g->pad && !p->image)) {
+    if (!own || !p->Kp || !p->off) {
         plan_free(p);
         return 0;
     }
-    if (g->pad) memset(p->image, 0, padded_size(g) * sizeof(float));
     for (int k = 0; k < taps; k++) {
         const int c = k / area, y = k % area / g->kw, x = k % g->kw;
         p->off[k] = (c * ph + y) * pw + x;
@@ -513,15 +520,19 @@ int tk_sme_conv_forward(const float *X, const float *K, const float *bias,
     if (stride != 1 || !conv_pays(&g, n) || !have_unit()) return 0;
     const size_t out = (size_t)out_c * out_h(&g) * out_w(&g);
     conv_plan plans[TK_SME_THREADS];
-    int have = 0;
+    int have = 1;
     if (tk_threads_for((size_t)n * out * in_c * kh * kw, 1) == 1) threads = 1;
     threads = least(least(threads, n), TK_SME_THREADS);
-    while (have < threads && plan_make(&plans[have], K, &g, 0)) have++;
-    if (!have) return 0;
+    if (!plan_make(&plans[0], K, &g, 0)) return 0;
+    for (; have < threads; have++) {
+        plans[have] = plans[0];                  /* the same filters and offsets */
+        if (!plan_own(&plans[have], &g)) { plan_free_own(&plans[have]); break; }
+    }
     images_ctx c = { &g, X, K, bias, Z, Y, plans, act == TK_ACT_RELU };
     if (have > 1) tk_parallel_for_shared(n, 1, have, conv_images, &c);
     else          conv_images(&c, 0, n, 0);
-    while (have) plan_free(&plans[--have]);
+    while (have > 1) plan_free_own(&plans[--have]);
+    plan_free(&plans[0]);
     if (act != TK_ACT_RELU && act != TK_ACT_IDENTITY) {
         activate_ctx a = { Y, out, act };
         tk_parallel_for_n(n, 1, tk_threads_for(n * out * 4, TK_MT_FULL_DENSE),
