@@ -325,23 +325,27 @@ And whole training runs, where there is more to do than multiply:
 
 | training | NEON | matrix unit | |
 |---|--:|--:|:-:|
-| higgsml, 30 → 300 → 200 → 100 → 2 | 129 ms | 45 ms | **2.8×** |
-| mnist_flat, 784 → 64 → 32 → 10 | 31 ms | 16 ms | **1.9×** |
-| character RNN, 256 units | 0.72 s | 0.18 s | **4.0×** |
-| LeNet-5 | 160 ms | 82 ms | **2.0×** |
-| Mini-VGG | 2.33 s | 0.84 s | **2.8×** |
-| convolutional auto-encoder | 3.33 s | 1.49 s | **2.2×** |
+| higgsml, 30 → 300 → 200 → 100 → 2 | 128 ms | 44 ms | **2.9×** |
+| mnist_flat, 784 → 64 → 32 → 10 | 32 ms | 16 ms | **2.0×** |
+| character RNN, 256 units | 0.70 s | 0.13 s | **5.3×** |
+| character GRU, 256 units | 1.62 s | 0.33 s | **4.9×** |
+| LeNet-5 | 161 ms | 67 ms | **2.4×** |
+| Mini-VGG | 2.37 s | 0.78 s | **3.1×** |
+| denoising auto-encoder | 493 ms | 187 ms | **2.6×** |
 
 **When it is used.** There is nothing to configure. The library asks the CPU once, and
 uses the unit for the batched dense, convolution and recurrence calls
 (`linear_forward_batch`, `conv2d_forward`, `rnn_forward` and their backward passes in a
 Python `Session`). Very small jobs stay on the cores, because carrying the data there
 and back costs more than it saves: below about 4,000 multiplications for a
-convolution, 8,000 for a dense backward pass and 32,000 for a dense forward pass. One
-thread fills the unit, so these calls do not wake the thread pool.
+convolution, 8,000 for a dense backward pass and 32,000 for a dense forward pass. A
+single sample goes there in float32, bfloat16 and INT8 if the layer has 262,000 weights
+(INT8: a million) and takes up to 2 MB. One thread fills the unit, so dense layers and
+convolutions do not wake the thread pool; the recurrences use up to four, to compute
+their activations while the unit multiplies.
 
-**What it does not do.** Convolutions with a stride, the narrow storage formats and
-single-sample dense layers still run on NEON. SME is compiled in on Apple only,
+**What it does not do.** Convolutions with a stride and the other narrow storage
+formats still run on NEON. SME is compiled in on Apple only,
 because no other processor that has it has been tested; every other machine uses the
 kernels it always did.
 Results agree with NEON to about 1e-6, not bit for bit. `MANTISSA_SME=0` in the

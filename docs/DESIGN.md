@@ -346,6 +346,18 @@ What decided the details:
   of the time, on all ten 0.80 to 1.01, and in training it gains nothing. So there is
   a call of its own for it, `tk_conv2d_predict_f32`.
 
+**One sample at a time.** With a single input there is nothing to share the cost of
+rearranging `W`, so its rows are added up where they lie: sixteen at a time, each in four
+vectors of ZA. The gain is in reading the weights, over 200 GB/s out of the L2 cache
+against 90 for a core. Two limits come from whole networks, not from the call alone:
+
+- *Below 262k weights (INT8: 1M) it stays on the cores.* A core that has used the unit runs
+  about a quarter slower for the next 25 µs, and the sampling loop of a small GRU lost 10%.
+- *Above 2 MB too.* One layer of 2 to 8 MB takes 0.5 to 0.6 of the time, but four or more in
+  a row no longer fit the L2 cache, and there several cores read faster: 1.2 to 1.4. At 2 MB
+  and below, no depth from 1 to 48 layers was more than 2% slower in bfloat16 and INT8, and
+  one of the float32 networks (16 layers of 2 MB) 12%.
+
 `dW` and `dX` came out bit-equal to NEON in a direct comparison without zero
 gradients, the forward pass within 1e-6. One difference remains: NEON skips a sample
 whose gradient is exactly zero, the unit multiplies it, so an infinite input there
@@ -397,6 +409,14 @@ Time against the NEON kernels on 10 threads, batch 32, relu, paired medians:
   up to eight samples, but by no more than it takes to reach 4096 patches: past that
   the transposed copies only push each other out of the L2 cache. Training on 128×128
   images, batch 8: 0.34 to 0.25 s and 201 to 155 MiB, same bits.
+- **Few filters share a tile.** Six filters fill 6 of a tile's 16 rows. With eight or
+  less, neighbouring output rows go into the same tile, whose panel then holds the filters
+  once per row, each shifted down by a row of the image. LeNet-5 trains in 0.85 of the
+  time, autoencoders in 0.83 to 0.87. The price: a nan in the input can reach the output
+  rows that share its tile. Masking it out cost 40 to 100% of the gain.
+- **All threads read one copy of the filters.** The forward pass for predictions packed
+  them once per thread; a VGG-11 sized network now predicts with 90 MiB in place of 158, in
+  0.73 of the time.
 - **What stays on NEON:** strides other than 1; fewer than 2^12 multiplications; the
   gradient from one or two channels to one; and the backward pass of kernels that are
   not square, because `dX` pads both directions alike.
@@ -412,6 +432,12 @@ rearranges `W` for the unit every time, and between two steps `W` does not chang
 that once per sequence cuts a step from 14.2 to 9.2 µs forward and from 9.3 to 5.4 µs
 backward (32 samples, 256 units). A single step of a single sample does not repay it
 and takes the ordinary dense path.
+
+The product waits for the activations of the step before, and the unit idles while a
+core computes them. The samples of a batch never meet, though. So up to four workers take
+16 samples each through the whole sequence, and one multiplies while another is busy with
+tanh: 0.73 of the time for a GRU, 0.81 for an RNN, bit for bit the same. Slices of 8
+samples were worse, since they leave half a tile empty.
 
 The gated recurrent unit has six products per step, three with the input and three with
 the state. The three with the input are known for the whole sequence beforehand and run
@@ -723,6 +749,10 @@ moments compare two different machines.
   slower at batch 32, break-even at batch 1024. The conv path packs both operands
   on every call, and a dense layer's are already contiguous. Two samples per pass
   over unpacked rows gave 1.2 to 1.4x instead.
+- **Bias gradient out of the weight gradient's product.** The rows of `dZ` pass through the
+  unit there anyway, and adding them up on the way made RNN training 2 to 4% faster. Then
+  the loop that had done it before learned to add four vectors at once, and the gain was
+  gone (1.00 on three models).
 - **Leftover rows through the 4-row kernel for packed fp4** — 1.2x slower at ten
   outputs; unpacking four rows costs more than one or two single-row dots.
 
