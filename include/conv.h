@@ -72,6 +72,11 @@ TK_API void tk_maxpool2d_backward_f32(const float *dY, const int32_t *argmax,
                                       int n, int c, int in_h, int in_w,
                                       int out_h, int out_w);
 
+/* The same gradient without argmax: the winners are found again in X, so the forward
+ * pass can be called with argmax NULL. */
+TK_API void tk_maxpool2d_grad_f32(const float *X, const float *dY, float *dX,
+                                  int n, int c, int in_h, int in_w, int pool, int stride);
+
 /* Dense layer forward, batched float32 (the CNN head): Y = act(X @ W^T + bias).
  *   X : n x in_dim,  W : out_dim x in_dim (row-major),  Y/Z : n x out_dim.
  * Z (pre-activation) may be NULL. */

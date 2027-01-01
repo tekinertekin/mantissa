@@ -758,10 +758,11 @@ static void test_conv_batch_reference(void) {
 }
 
 /* Every window/stride against a plain reference: values, first-maximum index,
- * argmax left out, and a nan that must come through with its own index. */
+ * argmax left out, a nan that must come through with its own index, and the same
+ * gradient with and without the index. */
 static void test_maxpool_reference(void) {
     enum { N = 3, C = 5, H = 13, W = 17, SZ = N * C * H * W };
-    static float X[SZ], Y[SZ], Y2[SZ];
+    static float X[SZ], Y[SZ], Y2[SZ], dY[SZ], dX[SZ], dX2[SZ];
     static int32_t am[SZ];
     tk_rng rng = tk_rng_seed(61);
     int bad = 0;
@@ -790,6 +791,10 @@ static void test_maxpool_reference(void) {
                         if (am[o] != best || memcmp(&Y[o], &Y2[o], 4)
                             || (seen ? !isnan(Y[o]) : Y[o] != xp[best])) bad++;
                     }
+                for (int i = 0; i < SZ; i++) dY[i] = tk_rng_f01(&rng) - 0.5f;
+                tk_maxpool2d_backward_f32(dY, am, dX, N, C, H, W, oh, ow);
+                tk_maxpool2d_grad_f32(X, dY, dX2, N, C, H, W, pool, stride);
+                bad += memcmp(dX, dX2, sizeof dX) != 0;
             }
     check_ok(bad == 0, "maxpool: 16 window/stride pairs match the reference (%d wrong)", bad);
 }

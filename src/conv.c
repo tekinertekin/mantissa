@@ -1722,28 +1722,54 @@ static void pool_row_2x2(const float *restrict r0, const float *restrict r1,
     }
 }
 
-/* Any other window. `nan`: the plane holds one, so look for it; otherwise the
- * plain comparison is enough and compiles to selects. */
+/* The winner of any other window: its place, and its value in *top. `nan`: the plane
+ * holds one, so look for it; otherwise the plain comparison is enough and compiles to
+ * selects. */
+static inline int pool_winner(const float *restrict xp, int iy0, int ix0, int in_w,
+                              int pool, int nan, float *top) {
+    int best = iy0 * in_w + ix0;
+    float m = xp[best];
+    for (int py = 0; py < pool; py++) {
+        const int base = (iy0 + py) * in_w + ix0;
+        for (int px = 0; px < pool; px++)
+            if (xp[base + px] > m) { m = xp[base + px]; best = base + px; }
+    }
+    for (int i = 0; nan && i < pool * pool; i++) {
+        const int at = (iy0 + i / pool) * in_w + ix0 + i % pool;
+        if (isnan(xp[at])) { m = xp[at]; best = at; break; }
+    }
+    *top = m;
+    return best;
+}
+
 static void pool_plane(const float *restrict xp, float *restrict yp,
                        int32_t *restrict ap, int oh, int ow, int in_w,
                        int pool, int stride, int nan) {
     for (int oy = 0; oy < oh; oy++)
         for (int ox = 0; ox < ow; ox++) {
-            const int iy0 = oy * stride, ix0 = ox * stride;
-            int best = iy0 * in_w + ix0;
-            float m = xp[best];
-            for (int py = 0; py < pool; py++) {
-                const int base = (iy0 + py) * in_w + ix0;
-                for (int px = 0; px < pool; px++)
-                    if (xp[base + px] > m) { m = xp[base + px]; best = base + px; }
-            }
-            for (int i = 0; nan && i < pool * pool; i++) {
-                const int at = (iy0 + i / pool) * in_w + ix0 + i % pool;
-                if (isnan(xp[at])) { m = xp[at]; best = at; break; }
-            }
-            yp[(size_t)oy * ow + ox] = m;
-            if (ap) ap[(size_t)oy * ow + ox] = (int32_t)best;
+            const size_t at = (size_t)oy * ow + ox;
+            const int best = pool_winner(xp, oy * stride, ox * stride, in_w, pool, nan, yp + at);
+            if (ap) ap[at] = (int32_t)best;
         }
+}
+
+/* pool_row_2x2 on the way back: dy goes to the winner of each window, 0 to the rest. */
+static void pool_row_2x2_back(const float *restrict r0, const float *restrict r1,
+                              const float *restrict dy,
+                              float *restrict d0, float *restrict d1, int ow) {
+    for (int ox = 0; ox < ow; ox++) {
+        const float b = r0[2 * ox + 1], c = r1[2 * ox], d = r1[2 * ox + 1];
+        float m = r0[2 * ox];
+        int32_t k = 0;
+        int t = TK__POOL_TAKE(b, m); m = t ? b : m; k = t ? 1 : k;
+        t = TK__POOL_TAKE(c, m);     m = t ? c : m; k = t ? 2 : k;
+        t = TK__POOL_TAKE(d, m);     k = t ? 3 : k;
+        const float g = dy[ox] + 0.0f;            /* no negative zeros */
+        d0[2 * ox]     = k == 0 ? g : 0.0f;
+        d0[2 * ox + 1] = k == 1 ? g : 0.0f;
+        d1[2 * ox]     = k == 2 ? g : 0.0f;
+        d1[2 * ox + 1] = k == 3 ? g : 0.0f;
+    }
 }
 
 typedef struct {
@@ -1821,6 +1847,58 @@ void tk_maxpool2d_backward_f32(const float *dY, const int32_t *argmax,
     const int T = tk_threads_for((size_t)n * c * ipix, TK_MT_FULL_DENSE);
     if (T > 1) tk_parallel_for_n(n * c, 1, T, pool_bwd_worker, &ctx);
     else       pool_bwd_worker(&ctx, 0, n * c, 0);
+}
+
+typedef struct {
+    const float *X, *dY;
+    float *dX;
+    int in_h, in_w, oh, ow, pool, stride;
+} tk_pool_grad_ctx;
+
+static void pool_grad_worker(void *p, int pl0, int pl1, int worker) {
+    (void)worker;
+    const tk_pool_grad_ctx *c = (const tk_pool_grad_ctx *)p;
+    const int in_w = c->in_w, ow = c->ow;
+    const size_t ipix = (size_t)c->in_h * in_w, opix = (size_t)c->oh * ow;
+    for (int pl = pl0; pl < pl1; pl++) {
+        const float *x = c->X + pl * ipix, *dy = c->dY + pl * opix;
+        float *dx = c->dX + pl * ipix;
+        if (c->pool == 2 && c->stride == 2) {
+            for (int oy = 0; oy < c->oh; oy++) {
+                float *d0 = dx + (size_t)2 * oy * in_w, *d1 = d0 + in_w;
+                const float *r0 = x + (size_t)2 * oy * in_w;
+                pool_row_2x2_back(r0, r0 + in_w, dy + (size_t)oy * ow, d0, d1, ow);
+                if (in_w > 2 * ow) d0[2 * ow] = d1[2 * ow] = 0.0f;
+            }
+            memset(dx + (size_t)2 * c->oh * in_w, 0,
+                   (size_t)(c->in_h - 2 * c->oh) * in_w * sizeof(float));
+            continue;
+        }
+        memset(dx, 0, ipix * sizeof(float));
+        int nan = 0;
+        for (size_t i = 0; i < ipix; i++) nan |= x[i] != x[i];
+        for (int oy = 0; oy < c->oh; oy++)
+            for (int ox = 0; ox < ow; ox++) {
+                float m;
+                dx[pool_winner(x, oy * c->stride, ox * c->stride, in_w, c->pool, nan, &m)]
+                    += dy[(size_t)oy * ow + ox];
+            }
+    }
+}
+
+void tk_maxpool2d_grad_f32(const float *X, const float *dY, float *dX,
+                           int n, int c, int in_h, int in_w, int pool, int stride) {
+    if (n <= 0 || c <= 0 || in_h <= 0 || in_w <= 0) return;
+    const int oh = tk_conv2d_out_dim(in_h, pool, stride, 0);
+    const int ow = tk_conv2d_out_dim(in_w, pool, stride, 0);
+    if (oh <= 0 || ow <= 0) {
+        memset(dX, 0, (size_t)n * c * in_h * in_w * sizeof(float));
+        return;
+    }
+    tk_pool_grad_ctx ctx = { X, dY, dX, in_h, in_w, oh, ow, pool, stride };
+    const int T = tk_threads_for((size_t)n * c * oh * ow * pool * pool, TK_MT_FULL_DENSE);
+    if (T > 1) tk_parallel_for_n(n * c, 1, T, pool_grad_worker, &ctx);
+    else       pool_grad_worker(&ctx, 0, n * c, 0);
 }
 
 /* --- batched float32 dense head ------------------------------------------ */

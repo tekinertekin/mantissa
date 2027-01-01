@@ -342,6 +342,7 @@ Runnable cross-check: [`python/test_conv_binding.py`](../python/test_conv_bindin
 | The same when no backward pass follows, on more cores | `tk_conv2d_predict_f32` |
 | Conv layer backward (dK/db/dX, batch-summed) | `tk_conv2d_backward_f32` |
 | Max pooling forward / backward (argmax scatter) | `tk_maxpool2d_f32` / `tk_maxpool2d_backward_f32` |
+| Max pooling backward from the input, no argmax kept | `tk_maxpool2d_grad_f32` |
 | A whole batch through a float32 dense layer (CNN head) | `tk_linear_forward_batch_f32` / `tk_linear_backward_batch_f32` |
 | Softmax + cross-entropy, fused (loss + dlogits) | `tk_softmax_xent_f32` |
 | Plain float32 SGD update | `tk_sgd_update_f32` |

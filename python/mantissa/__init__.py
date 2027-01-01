@@ -269,6 +269,12 @@ class Mantissa:
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # n, c, in_h, in_w
             ctypes.c_int, ctypes.c_int,           # pool, stride
         ]
+        self._lib.tk_maxpool2d_grad_f32.restype = None
+        self._lib.tk_maxpool2d_grad_f32.argtypes = [
+            _f32p, _f32p, _f32p,                  # X, dY, dX
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int,           # pool, stride
+        ]
         self._lib.tk_maxpool2d_backward_f32.restype = None
         self._lib.tk_maxpool2d_backward_f32.argtypes = [
             _f32p, _i32p, _f32p,                  # dY, argmax, dX
@@ -611,6 +617,12 @@ class Mantissa:
         if dX_wb:
             dX_wb()
 
+    def maxpool2d_grad(self, X, dY, dX, n: int, c: int, in_h: int, in_w: int,
+                       pool: int, stride: int):
+        """Max pooling backward from the layer's input: the winners are found again,
+        so maxpool2d can run with argmax=None. Same bits as maxpool2d_backward."""
+        self.session().maxpool2d_grad(X, dY, dX, n, c, in_h, in_w, pool, stride)
+
     def linear_forward_batch(self, W, X, bias, Z, Y, n: int, out_dim: int,
                              in_dim: int, act: int):
         """Batched float32 dense forward (the CNN head): Y = act(X @ W^T +
@@ -924,6 +936,14 @@ class Session:
             self._fp(dY, ysz, "dY"), self._ip(argmax, ysz, "argmax"),
             self._fp(dX, n * c * in_h * in_w, "dX"),
             n, c, in_h, in_w, out_h, out_w)
+
+    def maxpool2d_grad(self, X, dY, dX, n, c, in_h, in_w, pool, stride):
+        oh = self.conv2d_out_dim(in_h, pool, stride, 0)
+        ow = self.conv2d_out_dim(in_w, pool, stride, 0)
+        size = n * c * in_h * in_w
+        self._lib.tk_maxpool2d_grad_f32(
+            self._fp(X, size, "X"), self._fp(dY, n * c * oh * ow, "dY"),
+            self._fp(dX, size, "dX"), n, c, in_h, in_w, pool, stride)
 
     def linear_forward_batch(self, W, X, bias, Z, Y, n, out_dim, in_dim, act):
         self._lib.tk_linear_forward_batch_f32(
