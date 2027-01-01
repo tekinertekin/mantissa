@@ -6,6 +6,33 @@ dense layer (4.2M params) unless noted, and are indicative, not absolute.
 
 ---
 
+## v0.2.14 — 2027-01-01  (tag `v0.2.14`)
+
+**Faster training on the matrix unit (M4), at the same accuracy and memory**
+
+- GRU training takes 0.67 of its former time and RNN training 0.76, bit for bit the same:
+  the samples of a batch are shared among four threads, and the gate loops vectorize.
+- Convolutions with few filters fill the unit's tiles: LeNet-5 0.85, autoencoders 0.83 to
+  0.87, Mini-VGG 0.95. The last bits of a gradient change.
+
+**Inference**
+
+- `tk_conv2d_predict_f32` keeps one copy of the filters for all threads: peak RSS of a
+  VGG-11 sized network 158 to 90 MiB, time 0.73.
+- One sample through a large bfloat16, INT8 or float32 layer runs on the matrix unit: 0.5
+  to 0.6 of the time at 1024×1024.
+- Narrowing to bfloat16 is 5 times as fast.
+
+**Fixes**
+
+- A layer from `prepare` or `prepare_blocked` gave wrong results when two threads used it
+  at once.
+- `prepare_rows` stored the largest weights of some rows of 4096 or more as inf in fp16 and
+  E5M2, and was wrong if `out` was the input array.
+- 2-D float64 and Fortran-ordered arrays raised TypeError, and other float64 input cost a
+  Python float per value: 4 million weights took 190 MiB to hand over, now 32.
+- `adam_update` with a step below 1 raises ValueError instead of turning weights into nan.
+
 ## v0.2.13 — 2026-12-30  (tag `v0.2.13`)
 
 - `tk_conv2d_predict_f32` (`conv2d_predict` in a Python `Session`): the forward pass
