@@ -103,6 +103,14 @@ void tk_rnn_forward_f32(const float *W, const float *b, const float *X,
     product_free(&c.by);
 }
 
+/* dz = (g + dz) (1 - h^2) for one sample: dz arrives holding what the step after sent
+ * back. It is scratch of ours, so the caller's dZ may be H or dH without this loop
+ * falling back to one element at a time. */
+static void through_tanh(float *restrict dz, const float *restrict g,
+                         const float *restrict h, int u) {
+    for (int o = 0; o < u; o++) dz[o] = (g[o] + dz[o]) * (1.0f - h[o] * h[o]);
+}
+
 typedef struct {
     product by;
     const float *H, *dH;
@@ -117,10 +125,9 @@ static void rnn_backward_samples(void *job, int from, int to, int worker) {
     for (int t = c->steps - 1; t >= 0; t--) {
         const size_t step = (size_t)t * c->n * u;
         for (int i = from; i < to; i++) {
-            const float *g = c->dH + step + (size_t)i * u, *h = c->H + step + (size_t)i * u;
-            const float *later = c->din + (size_t)i * k + d;
-            float *z = c->dZ + step + (size_t)i * u;
-            for (int o = 0; o < u; o++) z[o] = (g[o] + later[o]) * (1.0f - h[o] * h[o]);
+            float *later = c->din + (size_t)i * k + d;
+            through_tanh(later, c->dH + step + (size_t)i * u, c->H + step + (size_t)i * u, u);
+            memcpy(c->dZ + step + (size_t)i * u, later, (size_t)u * sizeof *later);
         }
         multiply(&c->by, c->dZ + step + (size_t)from * u, c->din + (size_t)from * k, to - from, worker);
         for (int i = from; c->dX && i < to; i++)
@@ -142,31 +149,34 @@ int tk_rnn_backward_f32(const float *W, const float *H, const float *dH,
     return 1;
 }
 
-/* The two parts of a state update that need no matrix, for one sample. */
-static void gru_gates(const float *restrict h, float *restrict a, const float *restrict b,
-                      float *restrict next, int u) {
-    float *restrict r = a, *restrict z = a + u, *restrict m = a + 2 * u;
-    const float *restrict bm = b + 2 * u;
-    for (int o = 0; o < 2 * u; o++) a[o] += b[o];
-    tk_activate(a, 2 * u, TK_ACT_SIGMOID);
-    for (int o = 0; o < u; o++) m[o] += r[o] * bm[o];
+/* The two parts of a state update that need no matrix, for one sample. The gates of a
+ * row come as separate arguments: that is what tells the compiler they do not overlap,
+ * and without it these loops are not vectorized. rz is r, then z. */
+static void gru_gates(const float *restrict h, float *restrict rz, float *restrict m,
+                      const float *restrict b, float *restrict next, int u) {
+    const float *z = rz + u, *bm = b + 2 * u;
+    for (int o = 0; o < 2 * u; o++) rz[o] += b[o];
+    tk_activate(rz, 2 * u, TK_ACT_SIGMOID);
+    for (int o = 0; o < u; o++) m[o] += rz[o] * bm[o];
     tk_activate(m, u, TK_ACT_TANH);
     for (int o = 0; o < u; o++) next[o] = m[o] + z[o] * (h[o] - m[o]);
 }
 
 /* g: gradient of the new state on entry, on return the part of it that reaches the old
- * state directly, past the gates. */
-static void gru_gates_back(const float *restrict h, float *restrict a, float *restrict b,
+ * state directly, past the gates. a and b are the three gates of A and of B. */
+static void gru_gates_back(const float *restrict h,
+                           float *restrict ar, float *restrict az, float *restrict am,
+                           float *restrict br, float *restrict bz, float *restrict bm,
                            float *restrict g, int u) {
     for (int o = 0; o < u; o++) {
-        const float r = a[o], z = a[u + o], m = a[2 * u + o];
+        const float r = ar[o], z = az[o], m = am[o];
         const float dm = g[o] * (1.0f - z) * (1.0f - m * m);
         const float dz = g[o] * (h[o] - m) * z * (1.0f - z);
-        const float dr = dm * b[2 * u + o] * r * (1.0f - r);
-        a[o] = b[o] = dr;
-        a[u + o] = b[u + o] = dz;
-        a[2 * u + o] = dm;
-        b[2 * u + o] = dm * r;
+        const float dr = dm * bm[o] * r * (1.0f - r);
+        ar[o] = br[o] = dr;
+        az[o] = bz[o] = dz;
+        am[o] = dm;
+        bm[o] = dm * r;
         g[o] *= z;
     }
 }
@@ -187,8 +197,10 @@ static void gru_forward_samples(void *job, int from, int to, int worker) {
         float *a = c->A + (size_t)t * c->n * g, *b = c->B + (size_t)t * c->n * g;
         float *next = c->S + (size_t)(t + 1) * c->n * u;
         multiply(&c->by, h + (size_t)from * u, b + (size_t)from * g, to - from, worker);
-        for (int i = from; i < to; i++)
-            gru_gates(h + (size_t)i * u, a + (size_t)i * g, b + (size_t)i * g, next + (size_t)i * u, u);
+        for (int i = from; i < to; i++) {
+            float *rz = a + (size_t)i * g;
+            gru_gates(h + (size_t)i * u, rz, rz + 2 * u, b + (size_t)i * g, next + (size_t)i * u, u);
+        }
     }
 }
 
@@ -216,7 +228,8 @@ static void gru_backward_samples(void *job, int from, int to, int worker) {
             float *restrict grad = c->grad + at;
             const float *restrict through = c->through + at;
             for (int o = 0; o < u; o++) grad[o] += dh[at + o] + through[o];
-            gru_gates_back(h + at, a + (size_t)i * g, b + (size_t)i * g, grad, u);
+            float *ai = a + (size_t)i * g, *bi = b + (size_t)i * g;
+            gru_gates_back(h + at, ai, ai + u, ai + 2 * u, bi, bi + u, bi + 2 * u, grad, u);
         }
         if (t) multiply(&c->by, b + (size_t)from * g, c->through + (size_t)from * u, to - from, worker);
     }
