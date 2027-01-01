@@ -102,6 +102,37 @@ static void outer_sum(const float *A, size_t lda, const float *B, size_t ldb,
     }
 }
 
+/* The same for m <= 16: one row of four tiles, where outer_sum would leave the lower two
+ * of its four empty. Never adds. */
+__arm_new("za") TK_SME
+static void outer_sum_low(const float *A, size_t lda, const float *B, size_t ldb,
+                          float *C, size_t ldc, size_t m, size_t n, size_t k) {
+    const size_t v = svcntw();
+    const svbool_t rows = svwhilelt_b32_u64(0, m);
+    for (size_t j = 0; j < n; j += 4 * v) {
+        const svcount_t cols = svwhilelt_c32_u64(j, n, 4);
+        const svbool_t j0 = svwhilelt_b32_u64(j, n), j1 = svwhilelt_b32_u64(j + v, n);
+        const svbool_t j2 = svwhilelt_b32_u64(j + 2 * v, n), j3 = svwhilelt_b32_u64(j + 3 * v, n);
+        const float *a = A, *b = B + j;
+        svzero_za();
+        for (size_t l = 0; l < k; l++, a += lda, b += ldb) {
+            const svfloat32_t x = svld1_f32(rows, a);
+            const svfloat32x4_t y = svld1_f32_x4(cols, b);
+            svmopa_za32_f32_m(0, rows, j0, x, svget4_f32(y, 0));
+            svmopa_za32_f32_m(1, rows, j1, x, svget4_f32(y, 1));
+            svmopa_za32_f32_m(2, rows, j2, x, svget4_f32(y, 2));
+            svmopa_za32_f32_m(3, rows, j3, x, svget4_f32(y, 3));
+        }
+        for (size_t r = 0; r < m; r++) {
+            float *c = C + r * ldc + j;
+            svst1_hor_za32(0, (uint32_t)r, j0, c);
+            if (j + v < n)     svst1_hor_za32(1, (uint32_t)r, j1, c + v);
+            if (j + 2 * v < n) svst1_hor_za32(2, (uint32_t)r, j2, c + 2 * v);
+            if (j + 3 * v < n) svst1_hor_za32(3, (uint32_t)r, j3, c + 3 * v);
+        }
+    }
+}
+
 /* D[n x m] = S[m x n]^T. If a row of D has room for whole vectors they are stored
  * whole, with something in the rest: see padded_w for why. */
 __arm_new("za") TK_SME
@@ -744,7 +775,8 @@ void tk_sme_matmul(const float *X, const float *M, float *Y, int n, int k, int m
     for (int i = 0; i < n; i += TK_SME_NR) {
         const int ni = least(TK_SME_NR, n - i);
         transpose(X + (size_t)i * k, k, pack, TK_SME_NR, ni, k);
-        outer_sum(pack, TK_SME_NR, M, m, Y + (size_t)i * m, m, ni, m, k, 0);
+        if (ni <= 16) outer_sum_low(pack, TK_SME_NR, M, m, Y + (size_t)i * m, m, ni, m, k);
+        else outer_sum(pack, TK_SME_NR, M, m, Y + (size_t)i * m, m, ni, m, k, 0);
     }
 }
 

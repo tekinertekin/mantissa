@@ -1,83 +1,144 @@
 /* Recurrences over a whole sequence. A step is dense products, so what is gained here
- * is around them: the weights are rearranged once for all steps instead of in each. */
+ * is around them: the weights are rearranged once for all steps instead of in each, and
+ * the samples of a batch, which never meet, go through the sequence on several cores. */
 #include "rnn.h"
 #include "conv.h"
+#include "pool.h"
 #include "sme.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-/* W is worth rearranging for the matrix unit if a step is big enough and there are
- * enough of them; a single step of one sample, as in sampling text, is neither. */
-static int unit_pays(int steps, int n, int u, int k) {
-    return (size_t)steps * n >= 16 && (size_t)n * u * k >= (size_t)1 << 15 && tk_sme_present();
+/* X W^T (turned) or X W for a W that stays the same from step to step. */
+typedef struct {
+    const float *M;              /* W, or its transpose, whichever the kernel reads */
+    float *copy, *pack;
+    int k, m, unit, workers;     /* X is n x k, the product n x m */
+} product;
+
+/* Samples per worker: they fill a tile of the matrix unit. While one worker is busy with
+ * the activations another has the unit, so a few are enough. */
+enum { TK_RNN_SAMPLES = 16, TK_RNN_WORKERS = 4 };
+
+static int least(int a, int b) { return a < b ? a : b; }
+
+/* The unit pays if a step is big enough and there are enough of them; a single step of
+ * one sample, as in sampling text, is neither. Returns 0 if there was no memory. */
+static int product_make(product *p, const float *W, int rows, int cols, int turned,
+                        int steps, int n) {
+    p->k = turned ? cols : rows;
+    p->m = turned ? rows : cols;
+    p->M = W;
+    p->copy = p->pack = NULL;
+    p->workers = 1;
+    p->unit = (size_t)steps * n >= 16 && (size_t)n * rows * cols >= (size_t)1 << 15
+           && tk_sme_present();
+    if (p->unit) {
+        p->workers = least(least(n / TK_RNN_SAMPLES, TK_RNN_WORKERS), tk_num_threads());
+        if (p->workers < 1) p->workers = 1;
+        p->pack = tk_sme_scratch((size_t)p->workers * p->k * TK_SME_PANEL);
+        if (!p->pack) return 0;
+    }
+    if (p->unit != turned) return 1;
+    p->copy = tk_sme_scratch((size_t)rows * cols);
+    if (!p->copy) { free(p->pack); return 0; }
+    if (p->unit) tk_sme_transpose(W, p->copy, rows, cols);
+    else
+        for (int i = 0; i < rows; i++)
+            for (int j = 0; j < cols; j++) p->copy[(size_t)j * rows + i] = W[(size_t)i * cols + j];
+    p->M = p->copy;
+    return 1;
+}
+static void product_free(product *p) { free(p->copy); free(p->pack); }
+
+static void multiply(const product *p, const float *X, float *Y, int n, int worker) {
+    if (p->unit)
+        tk_sme_matmul(X, p->M, Y, n, p->k, p->m, p->pack + (size_t)worker * p->k * TK_SME_PANEL);
+    else
+        tk_linear_forward_batch_f32(p->M, X, NULL, NULL, Y, n, p->m, p->k, TK_ACT_IDENTITY);
+}
+
+/* fn(job, from, to, worker) for all samples, `from` to `to` through all steps at once. */
+static void for_samples(const product *p, int n, tk_row_fn fn, void *job) {
+    if (p->workers > 1) tk_parallel_for_n(n, TK_RNN_SAMPLES, p->workers, fn, job);
+    else fn(job, 0, n, 0);
+}
+
+typedef struct {
+    product by;
+    const float *b, *X, *h0;
+    float *in, *H;
+    int steps, n, d, u;
+} rnn_forward;
+
+static void rnn_forward_samples(void *job, int from, int to, int worker) {
+    const rnn_forward *c = job;
+    const int d = c->d, u = c->u, k = d + u;
+    const float *h = c->h0;
+    for (int t = 0; t < c->steps; t++) {
+        const float *x = c->X + (size_t)t * c->n * d;
+        float *in = c->in + (size_t)t * c->n * k, *out = c->H + (size_t)t * c->n * u;
+        for (int i = from; i < to; i++) {
+            memcpy(in + (size_t)i * k, x + (size_t)i * d, (size_t)d * sizeof *x);
+            memcpy(in + (size_t)i * k + d, h + (size_t)i * u, (size_t)u * sizeof *h);
+        }
+        multiply(&c->by, in + (size_t)from * k, out + (size_t)from * u, to - from, worker);
+        for (int i = from; i < to; i++) {
+            float *restrict row = out + (size_t)i * u;
+            for (int o = 0; o < u; o++) row[o] += c->b[o];
+            tk_activate(row, u, TK_ACT_TANH);
+        }
+        h = out;
+    }
 }
 
 void tk_rnn_forward_f32(const float *W, const float *b, const float *X,
                         const float *h0, float *in, float *H,
                         int steps, int n, int d, int u) {
-    const int k = d + u;
-    const size_t in_step = (size_t)n * k, out_step = (size_t)n * u;
-    float *Wt = NULL, *pack = NULL;
-    if (unit_pays(steps, n, u, k)) {
-        Wt = tk_sme_scratch((size_t)k * u);
-        pack = tk_sme_scratch((size_t)k * TK_SME_PANEL);
-    }
-    const int unit = Wt && pack;
-    if (unit) tk_sme_transpose(W, Wt, u, k);
+    rnn_forward c = { .b = b, .X = X, .h0 = h0, .in = in, .H = H,
+                      .steps = steps, .n = n, .d = d, .u = u };
+    if (!product_make(&c.by, W, u, d + u, 1, steps, n))
+        c.by = (product){ .M = W, .k = d + u, .m = u, .workers = 1 };
+    for_samples(&c.by, n, rnn_forward_samples, &c);
+    product_free(&c.by);
+}
 
-    const float *h = h0;
-    for (int t = 0; t < steps; t++) {
-        const float *x = X + t * (size_t)n * d;
-        float *joined = in + t * in_step, *out = H + t * out_step;
-        for (int i = 0; i < n; i++) {
-            memcpy(joined + (size_t)i * k, x + (size_t)i * d, (size_t)d * sizeof *in);
-            memcpy(joined + (size_t)i * k + d, h + (size_t)i * u, (size_t)u * sizeof *in);
+typedef struct {
+    product by;
+    const float *H, *dH;
+    float *dZ, *dX;
+    float *din;                  /* dZ W for one step: the gradients of x[t] and of h[t-1] */
+    int steps, n, d, u;
+} rnn_backward;
+
+static void rnn_backward_samples(void *job, int from, int to, int worker) {
+    const rnn_backward *c = job;
+    const int d = c->d, u = c->u, k = d + u;
+    for (int t = c->steps - 1; t >= 0; t--) {
+        const size_t step = (size_t)t * c->n * u;
+        for (int i = from; i < to; i++) {
+            const float *g = c->dH + step + (size_t)i * u, *h = c->H + step + (size_t)i * u;
+            const float *later = c->din + (size_t)i * k + d;
+            float *z = c->dZ + step + (size_t)i * u;
+            for (int o = 0; o < u; o++) z[o] = (g[o] + later[o]) * (1.0f - h[o] * h[o]);
         }
-        if (unit) {
-            tk_sme_matmul(joined, Wt, out, n, k, u, pack);
-            for (int i = 0; i < n; i++) {
-                float *restrict row = out + (size_t)i * u;
-                for (int o = 0; o < u; o++) row[o] += b[o];
-            }
-            tk_activate(out, n * u, TK_ACT_TANH);
-        } else {
-            tk_linear_forward_batch_f32(W, joined, b, NULL, out, n, u, k, TK_ACT_TANH);
-        }
-        h = out;
+        multiply(&c->by, c->dZ + step + (size_t)from * u, c->din + (size_t)from * k, to - from, worker);
+        for (int i = from; c->dX && i < to; i++)
+            memcpy(c->dX + ((size_t)t * c->n + i) * d, c->din + (size_t)i * k,
+                   (size_t)d * sizeof(float));
     }
-    free(Wt); free(pack);
 }
 
 int tk_rnn_backward_f32(const float *W, const float *H, const float *dH,
                         float *dZ, float *dX, int steps, int n, int d, int u) {
-    const int k = d + u, unit = unit_pays(steps, n, u, k);
-    const size_t step = (size_t)n * u;
-    /* din = dZ W for one step: the gradient of x[t] and, behind it, of h[t-1] */
-    float *din = tk_sme_scratch((size_t)n * k);
-    float *extra = tk_sme_scratch(unit ? (size_t)u * TK_SME_PANEL : (size_t)k * u);
-    if (!din || !extra) { free(din); free(extra); return 0; }
-    if (!unit)
-        for (int o = 0; o < u; o++)
-            for (int j = 0; j < k; j++) extra[(size_t)j * u + o] = W[(size_t)o * k + j];
-
-    memset(din, 0, (size_t)n * k * sizeof *din);
-    for (int t = steps - 1; t >= 0; t--) {
-        const float *g = dH + t * step, *h = H + t * step;
-        float *z = dZ + t * step;
-        for (int i = 0; i < n; i++) {
-            const float *later = din + (size_t)i * k + d;
-            for (int o = 0; o < u; o++) {
-                const size_t at = (size_t)i * u + o;
-                z[at] = (g[at] + later[o]) * (1.0f - h[at] * h[at]);
-            }
-        }
-        if (unit) tk_sme_matmul(z, W, din, n, u, k, extra);
-        else tk_linear_forward_batch_f32(extra, z, NULL, NULL, din, n, k, u, TK_ACT_IDENTITY);
-        for (int i = 0; dX && i < n; i++)
-            memcpy(dX + (t * (size_t)n + i) * d, din + (size_t)i * k, (size_t)d * sizeof *dX);
-    }
-    free(din); free(extra);
+    const size_t size = (size_t)n * (d + u);
+    rnn_backward c = { .H = H, .dH = dH, .dZ = dZ, .dX = dX, .din = tk_sme_scratch(size),
+                       .steps = steps, .n = n, .d = d, .u = u };
+    if (!c.din || !product_make(&c.by, W, u, d + u, 0, steps, n)) { free(c.din); return 0; }
+    memset(c.din, 0, size * sizeof(float));
+    for_samples(&c.by, n, rnn_backward_samples, &c);
+    product_free(&c.by);
+    free(c.din);
     return 1;
 }
 
@@ -110,60 +171,71 @@ static void gru_gates_back(const float *restrict h, float *restrict a, float *re
     }
 }
 
+typedef struct {
+    product by;
+    const float *dH;
+    float *S, *A, *B;
+    float *grad, *through;       /* backward: gradient of h, and the part by way of h U^T */
+    int steps, n, u;
+} gru_job;
+
+static void gru_forward_samples(void *job, int from, int to, int worker) {
+    const gru_job *c = job;
+    const int u = c->u, g = 3 * u;
+    for (int t = 0; t < c->steps; t++) {
+        const float *h = c->S + (size_t)t * c->n * u;
+        float *a = c->A + (size_t)t * c->n * g, *b = c->B + (size_t)t * c->n * g;
+        float *next = c->S + (size_t)(t + 1) * c->n * u;
+        multiply(&c->by, h + (size_t)from * u, b + (size_t)from * g, to - from, worker);
+        for (int i = from; i < to; i++)
+            gru_gates(h + (size_t)i * u, a + (size_t)i * g, b + (size_t)i * g, next + (size_t)i * u, u);
+    }
+}
+
 void tk_gru_forward_f32(const float *W, const float *U, const float *b,
                         const float *X, float *S, float *A, float *B,
                         int steps, int n, int d, int u) {
     const int g = 3 * u;
-    const size_t step = (size_t)n * u, wide = (size_t)n * g;
     /* the inputs of all steps are known, so their product is one batch */
     tk_linear_forward_batch_f32(W, X, b, NULL, A, steps * n, g, d, TK_ACT_IDENTITY);
+    gru_job c = { .S = S, .A = A, .B = B, .steps = steps, .n = n, .u = u };
+    if (!product_make(&c.by, U, g, u, 1, steps, n))
+        c.by = (product){ .M = U, .k = u, .m = g, .workers = 1 };
+    for_samples(&c.by, n, gru_forward_samples, &c);
+    product_free(&c.by);
+}
 
-    float *Ut = NULL, *pack = NULL;
-    if (unit_pays(steps, n, g, u)) {
-        Ut = tk_sme_scratch((size_t)u * g);
-        pack = tk_sme_scratch((size_t)u * TK_SME_PANEL);
+static void gru_backward_samples(void *job, int from, int to, int worker) {
+    const gru_job *c = job;
+    const int u = c->u, g = 3 * u;
+    for (int t = c->steps - 1; t >= 0; t--) {
+        const float *dh = c->dH + (size_t)t * c->n * u, *h = c->S + (size_t)t * c->n * u;
+        float *a = c->A + (size_t)t * c->n * g, *b = c->B + (size_t)t * c->n * g;
+        for (int i = from; i < to; i++) {
+            const size_t at = (size_t)i * u;
+            float *restrict grad = c->grad + at;
+            const float *restrict through = c->through + at;
+            for (int o = 0; o < u; o++) grad[o] += dh[at + o] + through[o];
+            gru_gates_back(h + at, a + (size_t)i * g, b + (size_t)i * g, grad, u);
+        }
+        if (t) multiply(&c->by, b + (size_t)from * g, c->through + (size_t)from * u, to - from, worker);
     }
-    const int unit = Ut && pack;
-    if (unit) tk_sme_transpose(U, Ut, g, u);
-    for (int t = 0; t < steps; t++) {
-        const float *h = S + t * step;
-        float *a = A + t * wide, *bt = B + t * wide;
-        if (unit) tk_sme_matmul(h, Ut, bt, n, u, g, pack);
-        else tk_linear_forward_batch_f32(U, h, NULL, NULL, bt, n, g, u, TK_ACT_IDENTITY);
-        for (int i = 0; i < n; i++)
-            gru_gates(h + (size_t)i * u, a + (size_t)i * g, bt + (size_t)i * g,
-                      S + (t + 1) * step + (size_t)i * u, u);
-    }
-    free(Ut); free(pack);
 }
 
 int tk_gru_backward_f32(const float *U, const float *S, const float *dH,
                         float *A, float *B, int steps, int n, int u) {
-    const int g = 3 * u, unit = unit_pays(steps, n, g, u);
-    const size_t step = (size_t)n * u, wide = (size_t)n * g;
-    float *through = tk_sme_scratch(step);       /* gradient of h by way of h U^T */
-    float *grad = tk_sme_scratch(step);
-    float *extra = tk_sme_scratch(unit ? (size_t)g * TK_SME_PANEL : (size_t)u * g);
-    if (!through || !grad || !extra) { free(through); free(grad); free(extra); return 0; }
-    if (!unit)
-        for (int o = 0; o < g; o++)
-            for (int j = 0; j < u; j++) extra[(size_t)j * g + o] = U[(size_t)o * u + j];
-
-    memset(through, 0, step * sizeof *through);
-    memset(grad, 0, step * sizeof *grad);
-    for (int t = steps - 1; t >= 0; t--) {
-        const float *from = dH + t * step, *h = S + t * step;
-        float *a = A + t * wide, *b = B + t * wide;
-        for (size_t i = 0; i < step; i++) grad[i] += from[i] + through[i];
-        for (int i = 0; i < n; i++)
-            gru_gates_back(h + (size_t)i * u, a + (size_t)i * g, b + (size_t)i * g,
-                           grad + (size_t)i * u, u);
-        if (t == 0) break;
-        if (unit) tk_sme_matmul(b, U, through, n, g, u, extra);
-        else tk_linear_forward_batch_f32(extra, b, NULL, NULL, through, n, u, g,
-                                         TK_ACT_IDENTITY);
+    const size_t size = (size_t)n * u;
+    gru_job c = { .dH = dH, .S = (float *)S, .A = A, .B = B, .grad = tk_sme_scratch(size),
+                  .through = tk_sme_scratch(size), .steps = steps, .n = n, .u = u };
+    if (!c.grad || !c.through || !product_make(&c.by, U, 3 * u, u, 0, steps, n)) {
+        free(c.grad); free(c.through);
+        return 0;
     }
-    free(through); free(grad); free(extra);
+    memset(c.grad, 0, size * sizeof(float));
+    memset(c.through, 0, size * sizeof(float));
+    for_samples(&c.by, n, gru_backward_samples, &c);
+    product_free(&c.by);
+    free(c.grad); free(c.through);
     return 1;
 }
 
