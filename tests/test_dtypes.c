@@ -190,6 +190,34 @@ static void test_threaded_layer(void) {
     free(Wl); free(xl); free(y);
 }
 
+/* One sample of a layer large enough for the matrix unit, odd in both directions, against
+ * float64. The rows end at the end of the buffer, where a sanitizer would see a step out. */
+static void test_large_forward(void) {
+    enum { O = 517, I = 523 };
+    tk_scalar_t *W = malloc(sizeof(tk_scalar_t) * O * I), *x = malloc(sizeof(tk_scalar_t) * I);
+    tk_scalar_t b[O];
+    float *y = malloc(sizeof(float) * (O + 1));
+    if (!W || !x || !y) abort();
+    tk_rng r = tk_rng_seed(516);
+    for (int k = 0; k < O * I; k++) W[k] = TK_FROM_FLOAT(tk_rng_f01(&r) - 0.5f);
+    for (int k = 0; k < I; k++) x[k] = TK_FROM_FLOAT(tk_rng_f01(&r) - 0.5f);
+    for (int k = 0; k < O; k++) b[k] = TK_FROM_FLOAT(tk_rng_f01(&r) - 0.5f);
+    y[O] = 123.0f;
+    tk_linear_forward(W, x, b, y, O, I, TK_ACT_IDENTITY);
+    double worst = 0;
+    for (int o = 0; o < O; o++) {
+        double z = TK_TO_FLOAT(b[o]), size = fabs(z);
+        for (int i = 0; i < I; i++) {
+            const double p = (double)TK_TO_FLOAT(W[o * I + i]) * TK_TO_FLOAT(x[i]);
+            z += p; size += fabs(p);
+        }
+        worst = fmax(worst, fabs(y[o] - z) / size);
+    }
+    check_ok(worst < 1e-6 && y[O] == 123.0f, "a %dx%d layer matches float64 (error %.1e of the sum)",
+             O, I, worst);
+    free(W); free(x); free(y);
+}
+
 static void test_batch_forward(void) {
     /* Batch forward must match per-sample tk_linear_forward to reduction-order
      * noise (same kernel; only chunk boundaries can shift kernel selection). */
@@ -794,6 +822,7 @@ int main(void) {
     test_nonfinite();
     test_forward_f32();
     test_threaded_layer();
+    test_large_forward();
     test_batch_forward();
     test_sr_unbiased();
     test_sr_unbiased_subnormal();

@@ -67,6 +67,10 @@ int main(void) {
             exact &= r.exact;
             contained &= r.contained;
         }
+    const outcome large = run(1027, 1221);      /* the matrix unit's path, where there is one */
+    worst = fmax(worst, large.error);
+    exact &= large.exact;
+    contained &= large.contained;
     check(worst < 1e-2, "error against float32, of |w||x|", worst);
     check(exact, "codes are the nearest ones and the sums are right", 0);
     check(contained, "a nan weight stays in its row", 0);

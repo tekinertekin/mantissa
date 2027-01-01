@@ -3,6 +3,7 @@
 #include "int8.h"
 #include "config.h"
 #include "pool.h"
+#include "sme.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -78,30 +79,25 @@ static void dot4(const int8_t *restrict W, size_t row, const int8_t *restrict x,
 
 typedef struct {
     const int8_t *W, *x;
-    const float *scales, *bias;
-    float *y, x_scale;
+    float *y;
     int in_dim;
-    tk_activation_t act;
 } int8_ctx;
 
+/* y = W x for rows o0 to o1 */
 static void rows_worker(void *p, int o0, int o1, int worker) {
     (void)worker;
     const int8_ctx *c = p;
     const size_t row = (size_t)c->in_dim;
-    for (int o = o0; o < o1;) {
-        const int rows = o + 4 <= o1 ? 4 : 1;
-        float total[4] = { 0.0f };
+    memset(c->y + o0, 0, (size_t)(o1 - o0) * sizeof *c->y);
+    for (int o = o0, rows; o < o1; o += rows) {
+        rows = o + 4 <= o1 ? 4 : 1;
         for (int at = 0; at < c->in_dim; at += CHUNK) {
             const int n = c->in_dim - at < CHUNK ? c->in_dim - at : CHUNK;
             const int8_t *W = c->W + o * row + at;
             int32_t sums[4];
             if (rows == 4) dot4(W, row, c->x + at, n, sums);
             else           sums[0] = dot(W, c->x + at, n);
-            for (int k = 0; k < rows; k++) total[k] += (float)sums[k];
-        }
-        for (int k = 0; k < rows; k++, o++) {
-            const float z = total[k] * c->scales[o] * c->x_scale;
-            c->y[o] = tk_act_scalar(z + (c->bias ? c->bias[o] : 0.0f), c->act);
+            for (int k = 0; k < rows; k++) c->y[o + k] += (float)sums[k];
         }
     }
 }
@@ -114,11 +110,16 @@ int tk_int8_linear_forward(const int8_t *restrict W, const float *restrict scale
     int8_t *code = malloc(in_dim > 0 ? (size_t)in_dim : 1);
     if (!code) return 0;
     const float x_scale = quantize(x, code, in_dim);
-    int8_ctx c = { W, code, scales, bias, y, x_scale, in_dim, act };
-    /* a product of bytes takes about a quarter of the time the thresholds are made for */
-    const int T = tk_threads_for((size_t)out_dim * in_dim / 4, TK_MT_FULL_GEMV);
-    if (T > 1) tk_parallel_for_n(out_dim, 4, T, rows_worker, &c);
-    else       rows_worker(&c, 0, out_dim, 0);
+    if (!tk_sme_matvec_i8(W, code, y, out_dim, in_dim)) {
+        int8_ctx c = { W, code, y, in_dim };
+        /* a product of bytes takes about a quarter of the time the thresholds are made for */
+        const int T = tk_threads_for((size_t)out_dim * in_dim / 4, TK_MT_FULL_GEMV);
+        if (T > 1) tk_parallel_for_n(out_dim, 4, T, rows_worker, &c);
+        else       rows_worker(&c, 0, out_dim, 0);
+    }
     free(code);
+    for (int o = 0; o < out_dim; o++) y[o] = y[o] * scales[o] * x_scale;
+    for (int o = 0; bias && o < out_dim; o++) y[o] += bias[o];
+    tk_activate(y, out_dim, act);
     return 1;
 }

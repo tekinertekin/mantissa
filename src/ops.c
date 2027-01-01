@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "pool.h"
+#include "sme.h"
 #include <stdlib.h>
 
 /* Two forward-pass ladders live here; they do NOT share a kernel:
@@ -309,6 +310,13 @@ void tk_linear_forward(const tk_scalar_t *restrict W,
                        float *restrict y,
                        int out_dim, int in_dim,
                        tk_activation_t act) {
+#if TK_DTYPE == TK_DTYPE_BFLOAT16
+    if (tk_sme_matvec_bf16(W, x, y, out_dim, in_dim)) {
+        for (int o = 0; bias && o < out_dim; o++) y[o] += TK_TO_FLOAT(bias[o]);
+        tk_activate(y, out_dim, act);
+        return;
+    }
+#endif
     const int T = tk_threads_for((size_t)out_dim * in_dim, TK_MT_FULL_GEMV);
     if (T > 1) {
         tk_gemv_ctx c = { W, x, bias, y, in_dim, act };

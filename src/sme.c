@@ -182,8 +182,137 @@ static float *scratch(size_t floats) {
     return aligned_alloc(128, (floats * sizeof(float) + 127) / 128 * 128);
 }
 
+/* Y holds the products of n samples: add the bias, copy that to Z if asked, activate. */
+static void finish(const float *bias, float *Z, float *Y, int n, int out_dim, int act) {
+    for (int s = 0; s < n; s++) {
+        float *y = Y + (size_t)s * out_dim;
+        for (int o = 0; bias && o < out_dim; o++) y[o] += bias[o];
+        if (Z) memcpy(Z + (size_t)s * out_dim, y, (size_t)out_dim * sizeof(float));
+        tk_activate(y, out_dim, (tk_activation_t)act);
+    }
+}
+
+/* ---- One sample: y = W x --------------------------------------------------
+ *
+ * A single x does not repay rearranging W. Its rows are added up where they lie, sixteen
+ * at a time and each in four vectors of ZA, so that one instruction takes 256 bytes of
+ * weights. The gain is in reading them: the unit gets over 200 GB/s out of the L2 cache,
+ * a core 90. */
+
+/* Row r of the sixteen is added up at PLACE(r): tile r / 4, slices r % 4 + 0, 4, 8, 12. */
+#define PLACE(r) (uint32_t)((r) % 4 * 4 + (r) / 4)
+
+/* Adds the columns of a tile up to four, and leaves them in slices to + 0, 4, 8, 12 of
+ * tile 0. */
+#define ACROSS(type, vectors, tile, to) do {                              \
+        const vectors a = svread_ver_za32_##type##_vg4(tile, 0),          \
+                      b = svread_ver_za32_##type##_vg4(tile, 4),          \
+                      c = svread_ver_za32_##type##_vg4(tile, 8),          \
+                      d = svread_ver_za32_##type##_vg4(tile, 12);         \
+        svwrite_za32_##type##_vg1x4(4 * (to), a);                         \
+        svadd_za32_##type##_vg1x4(4 * (to), b);                           \
+        svadd_za32_##type##_vg1x4(4 * (to), c);                           \
+        svadd_za32_##type##_vg1x4(4 * (to), d);                           \
+    } while (0)
+
+/* The sums of the sixteen rows: across every tile, then the same once more for the
+ * sixteen vectors this leaves in tile 0, and the last four in the order of the rows. */
+#define ROW_SUMS(type, vectors, sums) do {                                \
+        ACROSS(type, vectors, 0, 0);                                      \
+        ACROSS(type, vectors, 1, 1);                                      \
+        ACROSS(type, vectors, 2, 2);                                      \
+        ACROSS(type, vectors, 3, 3);                                      \
+        ACROSS(type, vectors, 0, 0);                                      \
+        const vectors v = svzip_##type##_x4(svread_za32_##type##_vg1x4(0)); \
+        const svbool_t all = svptrue_b32();                               \
+        sums = svadd_##type##_x(all,                                      \
+                   svadd_##type##_x(all, svget4_##type(v, 0), svget4_##type(v, 1)), \
+                   svadd_##type##_x(all, svget4_##type(v, 2), svget4_##type(v, 3))); \
+    } while (0)
+
+__arm_new("za") TK_SME
+static void matvec(const float *W, const float *x, float *y, int rows, int n) {
+    for (int r = 0; r < rows; r += 16, W += (size_t)16 * n) {
+        const int some = least(16, rows - r);
+        svzero_za();
+        for (int i = 0; i < n; i += 64) {
+            const svcount_t p = svwhilelt_c32_s64(i, n, 4);
+            const svfloat32x4_t v = svld1_f32_x4(p, x + i);
+            for (int k = 0; k < some; k++)
+                svmla_za32_f32_vg1x4(PLACE(k), svld1_f32_x4(p, W + (size_t)k * n + i), v);
+        }
+        svfloat32_t sums;
+        ROW_SUMS(f32, svfloat32x4_t, sums);
+        svst1_f32(svwhilelt_b32_s32(0, some), y + r, sums);
+    }
+}
+
+__arm_new("za") __arm_locally_streaming __attribute__((target("sme2,bf16")))
+static void matvec_bf16(const uint16_t *W, const uint16_t *x, float *y, int rows, int n) {
+    for (int r = 0; r < rows; r += 16, W += (size_t)16 * n) {
+        const int some = least(16, rows - r);
+        svzero_za();
+        for (int i = 0; i < n; i += 128) {
+            const svcount_t p = svwhilelt_c16_s64(i, n, 4);
+            const svbfloat16x4_t v = svreinterpret_bf16_u16_x4(svld1_u16_x4(p, x + i));
+            for (int k = 0; k < some; k++)
+                svdot_za32_bf16_vg1x4(PLACE(k), svreinterpret_bf16_u16_x4(
+                                          svld1_u16_x4(p, W + (size_t)k * n + i)), v);
+        }
+        svfloat32_t sums;
+        ROW_SUMS(f32, svfloat32x4_t, sums);
+        svst1_f32(svwhilelt_b32_s32(0, some), y + r, sums);
+    }
+}
+
+__arm_new("za") TK_SME
+static void matvec_i8(const int8_t *W, const int8_t *x, float *y, int rows, int n) {
+    for (int r = 0; r < rows; r += 16, W += (size_t)16 * n) {
+        const int some = least(16, rows - r);
+        svzero_za();
+        for (int i = 0; i < n; i += 256) {
+            const svcount_t p = svwhilelt_c8_s64(i, n, 4);
+            const svint8x4_t v = svld1_s8_x4(p, x + i);
+            for (int k = 0; k < some; k++)
+                svdot_za32_s8_vg1x4(PLACE(k), svld1_s8_x4(p, W + (size_t)k * n + i), v);
+        }
+        svint32_t sums;
+        ROW_SUMS(s32, svint32x4_t, sums);
+        svst1_f32(svwhilelt_b32_s32(0, some), y + r, svcvt_f32_s32_x(svptrue_b32(), sums));
+    }
+}
+
+/* From where the NEON kernels take several threads, up to 2 MB. Smaller W are faster here
+ * too, but a core that has used the unit runs a quarter slower for the next 25 us, so the
+ * program as a whole loses. Beyond the L2 cache several cores read faster, and that is
+ * where a network of four or more larger layers ends up. Narrow rows cost more in their
+ * sums than in their products. */
+static int matvec_pays(int rows, int n, size_t size) {
+    const size_t weights = (size_t)rows * n;
+    return weights >= (size_t)1 << (size == 1 ? 20 : 18) && weights * size <= (size_t)2 << 20
+        && n >= 128 && rows / 8 <= n && have_unit();
+}
+
+int tk_sme_matvec_bf16(const uint16_t *W, const uint16_t *x, float *y, int rows, int n) {
+    if (!matvec_pays(rows, n, sizeof *W)) return 0;
+    matvec_bf16(W, x, y, rows, n);
+    return 1;
+}
+
+int tk_sme_matvec_i8(const int8_t *W, const int8_t *x, float *y, int rows, int n) {
+    /* 127 * 127 * 2^16 < 2^31 */
+    if (n > 65536 || !matvec_pays(rows, n, sizeof *W)) return 0;
+    matvec_i8(W, x, y, rows, n);
+    return 1;
+}
+
 int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
                           float *Z, float *Y, int n, int out_dim, int in_dim, int act) {
+    if (n == 1 && matvec_pays(out_dim, in_dim, sizeof *W)) {
+        matvec(W, X, Y, out_dim, in_dim);
+        finish(bias, Z, Y, n, out_dim, act);
+        return 1;
+    }
     if (!forward_pays(n, out_dim, in_dim) || !have_unit()) return 0;
     const int kc = least(in_dim, TK_SME_KC), nc = least(n, TK_SME_NC);
     float *Xt = scratch((size_t)kc * nc), *Wt = scratch((size_t)kc * TK_SME_NR);
@@ -204,13 +333,7 @@ int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
     }
     free(Xt);
     free(Wt);
-
-    for (int s = 0; s < n; s++) {
-        float *y = Y + (size_t)s * out_dim;
-        for (int o = 0; bias && o < out_dim; o++) y[o] += bias[o];
-        if (Z) memcpy(Z + (size_t)s * out_dim, y, (size_t)out_dim * sizeof(float));
-        tk_activate(y, out_dim, (tk_activation_t)act);
-    }
+    finish(bias, Z, Y, n, out_dim, act);
     return 1;
 }
 
@@ -781,6 +904,15 @@ void tk_sme_matmul(const float *X, const float *M, float *Y, int n, int k, int m
 }
 
 #else  /* no SME in this build */
+
+int tk_sme_matvec_bf16(const uint16_t *W, const uint16_t *x, float *y, int rows, int n) {
+    (void)W; (void)x; (void)y; (void)rows; (void)n;
+    return 0;
+}
+int tk_sme_matvec_i8(const int8_t *W, const int8_t *x, float *y, int rows, int n) {
+    (void)W; (void)x; (void)y; (void)rows; (void)n;
+    return 0;
+}
 
 int tk_sme_linear_forward(const float *W, const float *X, const float *bias,
                           float *Z, float *Y, int n, int out_dim, int in_dim, int act) {
