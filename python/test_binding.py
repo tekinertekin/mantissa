@@ -89,6 +89,20 @@ def test_marshalling(tk):
     check(np.array_equal(np.frombuffer(out_arr, np.float32), y_np),
           "array('f') W and out=: zero-copy path, same values")
 
+    W64 = Wn.reshape(od, idim).astype(np.float64)        # any shape, one copy
+    wide = np.zeros(2 * od * idim, dtype=np.float32)
+    wide[::2] = Wn                                       # float32, not contiguous
+    y_64 = tk.linear_forward(W64, x.astype(np.float64), bn, od, idim, TANH)
+    y_wide = tk.linear_forward(wide[::2], x, bn, od, idim, TANH)
+    check(np.array_equal(np.float32(y_64), y_np)
+          and np.array_equal(np.float32(y_wide), y_np),
+          "float64 and non-contiguous numpy inputs == float32 inputs")
+
+    out_64 = np.zeros((od, 1), dtype=np.float64)
+    tk.linear_forward(Wn, x, bn, od, idim, TANH, out=out_64)
+    check(np.array_equal(out_64.ravel().astype(np.float32), y_np),
+          "out= float64 array: written back")
+
     expect(ValueError, "W: expected 12 float32 values, got 7",
            lambda: tk.linear_forward(np.zeros(7, np.float32), x, bn,
                                      od, idim, IDENTITY),
@@ -112,11 +126,14 @@ def test_train_step_writeback(tk):
           and np.array_equal(np.float32(bl), bn),
           "train_step: plain-list W/bias mutated via writeback, same loss")
 
-    W64 = W0.astype(np.float64)               # documented silent copy fallback
-    loss_64 = tk.train_step(W64, x, t, od, idim, TANH, 0.1,
-                            bias=np.zeros(od, dtype=np.float32))
-    check(loss_64 == loss_np and np.array_equal(W64.astype(np.float32), Wn),
-          "train_step: float64 W takes the copy path, still written back")
+    table = W0.reshape(od, idim)              # documented silent copy fallback
+    for label, W in (("float64", W0.astype(np.float64)),
+                     ("2-D float64", table.astype(np.float64)),
+                     ("Fortran-ordered", np.asfortranarray(table))):
+        loss = tk.train_step(W, x, t, od, idim, TANH, 0.1,
+                             bias=np.zeros(od, dtype=np.float32))
+        check(loss == loss_np and np.array_equal(np.float32(W).ravel(), Wn),
+              f"train_step: {label} W takes the copy path, still written back")
 
     Wa = array("f", W0.tolist())              # array('f'): zero-copy mutation
     loss_a = tk.train_step(Wa, x, t, od, idim, TANH, 0.1,

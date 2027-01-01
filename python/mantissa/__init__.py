@@ -41,14 +41,17 @@ def _as_c_float(seq, n: int, name: str = "buffer"):
     Zero-copy (mutation is seen by the caller automatically, writeback=None) for
     a C-contiguous float32 numpy.ndarray or an array('f'); a plain list/tuple is
     boxed into a ctypes buffer and, if the C call mutates it, copied back.
-    A float64 / non-contiguous numpy array silently falls back to the copy path
-    -- pass C-contiguous float32 for zero-copy."""
+    Any other numpy array (float64, non-contiguous) is copied once to float32
+    and copied back the same way -- pass C-contiguous float32 for zero-copy."""
     size = seq.size if _np is not None and isinstance(seq, _np.ndarray) else len(seq)
     if size != n:
         raise ValueError(f"{name}: expected {n} float32 values, got {size}")
-    if _np is not None and isinstance(seq, _np.ndarray) \
-            and seq.dtype == _np.float32 and seq.flags["C_CONTIGUOUS"]:
-        return seq.ctypes.data_as(_f32p), None
+    if _np is not None and isinstance(seq, _np.ndarray):
+        if seq.dtype == _np.float32 and seq.flags["C_CONTIGUOUS"]:
+            return seq.ctypes.data_as(_f32p), None
+        # not element by element: a Python float per value is ten times the array
+        buf = _np.ascontiguousarray(seq, dtype=_np.float32)
+        return buf.ctypes.data_as(_f32p), (lambda: seq.__setitem__(Ellipsis, buf))
     if isinstance(seq, array) and seq.typecode == "f":
         return (ctypes.c_float * n).from_buffer(seq), None
     buf = (ctypes.c_float * n)(*seq)                # list/tuple/other: one copy
@@ -78,14 +81,13 @@ def _bind_c_float(seq, n: int, name: str):
 def _as_c_int32(seq, n: int, name: str = "order"):
     """Expose an index sequence (length n) to C as int32. Zero-copy for a
     C-contiguous int32 numpy array; anything else (int64 permutation, list,
-    array('i')) is boxed into a small n*4-byte ctypes buffer -- still far
-    cheaper than copying the data rows it indexes."""
+    array('i')) is copied into n*4 bytes -- still far cheaper than copying the
+    data rows it indexes."""
     size = seq.size if _np is not None and isinstance(seq, _np.ndarray) else len(seq)
     if size != n:
         raise ValueError(f"{name}: expected {n} int32 indices, got {size}")
-    if _np is not None and isinstance(seq, _np.ndarray) \
-            and seq.dtype == _np.int32 and seq.flags["C_CONTIGUOUS"]:
-        return seq.ctypes.data_as(_i32p)
+    if _np is not None and isinstance(seq, _np.ndarray):
+        return _np.ascontiguousarray(seq, dtype=_np.int32).ctypes.data_as(_i32p)
     return (ctypes.c_int32 * n)(*(int(i) for i in seq))
 
 
