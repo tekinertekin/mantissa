@@ -181,10 +181,9 @@ static inline float tk_fp4_to_float(tk_fp4_t v) {
  * NOT the hardware FCVT rounding, which is round-half-to-EVEN and differs from
  * the reference on 0.39% of inputs -- see docs/DESIGN.md.
  *
- * bf16 is deliberately left on its exported function: its converter was already
- * branchless bit arithmetic, and inlining it measured no change (the float32
- * ladder came out at 1.007x, inside a 1.049x A/A noise band), so there is
- * nothing to buy for the extra code. t32/e5m2/fp4 keep the libm forms too --
+ * bf16 is inline so that whole arrays vectorize: narrowing a 784-pixel image, which a
+ * call per element made slower than the 10x784 product behind it, went from 602 to
+ * 106 ns on the M4. t32/e5m2/fp4 keep the libm forms too --
  * each would need its own exhaustive proof and no benchmark exercises them hot. */
 
 static inline tk_fp16_t tk__fp16_from_float(float f) {
@@ -212,6 +211,13 @@ static inline tk_f8_t tk__f8_from_float(float f) {
     const uint32_t sh = 141u - (a >> 23);                /* subnormal: |f|*2^9 */
     if ((a >> 23) == 0u || sh > 25u) return (tk_f8_t)s;
     return (tk_f8_t)(s | (((0x800000u | (a & 0x7FFFFFu)) + (1u << (sh - 1u))) >> sh));
+}
+
+static inline tk_bf16_t tk__bf16_from_float(float f) {
+    const uint32_t x = tk__f2u(f);
+    const uint32_t near = x + 0x7FFFu + ((x >> 16) & 1u);  /* to nearest, ties to even */
+    const uint32_t nan = x | 0x400000u;                    /* stays one, made quiet */
+    return (tk_bf16_t)(((x & 0x7FFFFFFFu) > 0x7F800000u ? nan : near) >> 16);
 }
 
 TK_API tk_fp16_t tk_float_to_fp16(float f);
@@ -243,7 +249,7 @@ TK_API tk_fp4_t  tk_float_to_fp4(float f);
 #elif TK_DTYPE == TK_DTYPE_BFLOAT16
     typedef tk_bf16_t tk_scalar_t;
     #define TK_TO_FLOAT(x)   tk_bf16_to_float(x)
-    #define TK_FROM_FLOAT(f) tk_float_to_bf16(f)
+    #define TK_FROM_FLOAT(f) tk__bf16_from_float(f)
     #define TK_DTYPE_NAME    "bfloat16"
     #define TK_MAX_MAG       3.3895314e38f
     #define TK_MANT_BITS     7

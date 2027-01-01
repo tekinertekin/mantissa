@@ -6,12 +6,7 @@
  * the branchless inline code in dtypes.h. A production hot path would use
  * hardware conversions (F16C _mm256_cvtps_ph for fp16, AVX512-BF16 for bf16). */
 
-tk_bf16_t tk_float_to_bf16(float f) {
-    uint32_t x = tk__f2u(f);
-    if ((x & 0x7FFFFFFFu) > 0x7F800000u) return (tk_bf16_t)((x >> 16) | 0x0040u); /* keep NaN */
-    x += 0x7FFFu + ((x >> 16) & 1u);          /* round to nearest, ties to even */
-    return (tk_bf16_t)(x >> 16);
-}
+tk_bf16_t tk_float_to_bf16(float f) { return tk__bf16_from_float(f); }
 
 tk_fp16_t tk_float_to_fp16(float f) { return tk__fp16_from_float(f); }
 
